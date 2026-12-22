@@ -1,0 +1,169 @@
+# Tollgate reference configuration.
+#
+# Every key is optional except `exporters`; omitted keys take the defaults
+# shown here. Unknown keys are rejected at startup, so typos fail loudly.
+# Validate with:  tollgate -config examples/tollgate.yaml -validate
+#
+# Secrets never go in this file: tokens and keys are referenced by
+# environment variable (…_env) or file path (…_file).
+#
+# Hot-reloadable sections (applied without restart when this file changes):
+#   rate_limit, redaction, sampling
+
+receivers:
+  grpc:
+    enabled: true
+    endpoint: 127.0.0.1:4317 # loopback by default; use 0.0.0.0:4317 in containers
+    max_concurrent_streams: 256
+    # tls:
+    #   cert_file: /etc/tollgate/tls/server.crt
+    #   key_file: /etc/tollgate/tls/server.key
+    #   client_ca_file: /etc/tollgate/tls/ca.crt   # enables mTLS
+    #   min_version: "1.3"
+  http:
+    enabled: true
+    endpoint: 127.0.0.1:4318
+    read_header_timeout: 10s
+    read_timeout: 30s
+    write_timeout: 30s
+    idle_timeout: 120s
+  # Per-request limit, enforced after decompression (gzip-bomb safe).
+  max_request_bytes: 4194304
+
+auth:
+  enabled: false
+  tokens: []
+  #  - tenant: checkout-team
+  #    token_env: TOLLGATE_TOKEN_CHECKOUT
+  #  - tenant: search-team
+  #    token_file: /run/secrets/search-token
+  #  - tenant: payments-team
+  #    # `tollgate -hash-token` prints this from a token on stdin
+  #    token_sha256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+
+admin:
+  endpoint: 127.0.0.1:8888 # /metrics /healthz /readyz
+  pprof: false # /debug/pprof; profiles can reveal memory contents
+  # auth_token_env: TOLLGATE_ADMIN_TOKEN  # protects /metrics and /debug/*
+
+pipeline:
+  queue_size: 1024 # requests
+  queue_max_spans: 200000 # spans across all queued requests
+  workers: 0 # 0 = GOMAXPROCS
+  retry_after: 2s # Retry-After sent with 429 / RESOURCE_EXHAUSTED when the queue is full
+  ready_high_watermark: 0.9 # /readyz fails above 90% queue utilisation
+
+rate_limit:
+  enabled: false
+  key: tenant # tenant (from auth token) or service (resource service.name)
+  spans_per_second: 50000
+  burst: 100000
+  max_keys: 10000
+  overrides: {}
+  #  checkout-team: {spans_per_second: 200000, burst: 400000}
+
+redaction:
+  enabled: true
+  # HMAC key for the "hash" action (>= 16 bytes). Unset = random per process.
+  hash_key_env: ""
+  attributes:
+    - key_pattern: '^http\.(request|response)\.header\.(authorization|proxy-authorization|cookie|set-cookie|x-api-key)$'
+      action: drop
+    - key: user.email
+      action: hash
+    - key: enduser.id
+      action: hash
+  patterns: # applied to every string value, span name and status message
+    email: true
+    bearer_token: true
+    jwt: true
+    credit_card: true # IIN + length + Luhn validated
+    custom: []
+    #  - name: us_ssn
+    #    regex: '\b\d{3}-\d{2}-\d{4}\b'
+  genai:
+    enabled: true
+    keys:
+      - gen_ai.prompt
+      - gen_ai.completion
+      - gen_ai.input.messages
+      - gen_ai.output.messages
+      - gen_ai.system_instructions
+      - gen_ai.tool.call.arguments
+      - gen_ai.tool.call.result
+    key_patterns:
+      - '^gen_ai\.(prompt|completion)\.\d+\.content$'
+    action: redact # redact | truncate | drop
+    max_length: 256 # used by truncate
+  max_depth: 16
+
+sampling:
+  enabled: true
+  decision_wait: 10s
+  tick_interval: 1s
+  max_traces: 50000 # hard memory caps; oldest trace is decided early when hit
+  max_spans: 200000
+  decision_cache_size: 100000
+  decision_cache_ttl: 60s
+  keep_errors: true
+  latency:
+    enabled: true
+    percentile: 0.99
+    window_size: 1000
+    min_samples: 100
+    threshold: 0s # > 0 also keeps any trace slower than this
+    max_services: 1000
+  debug_attributes: []
+  #  - key: tollgate.debug
+  #    value: "true"
+  probability: 0.1
+  service_probability: {}
+  #  checkout: 0.5
+  floor:
+    enabled: true
+    min_spans_per_minute: 5
+    span_kinds: [SERVER, CONSUMER]
+    max_services: 10000
+
+batch:
+  max_spans: 8192
+  max_bytes: 3145728
+  max_wait: 1s
+
+exporters:
+  - name: causeway
+    type: otlphttp
+    endpoint: http://localhost:4319/v1/traces
+    encoding: proto # proto | json
+    compression: gzip # gzip | none
+    timeout: 10s
+    headers: {}
+    headers_from_env: {}
+    #  Authorization: CAUSEWAY_AUTH_HEADER
+    workers: 2
+    queue_size: 16
+    retry:
+      enabled: true
+      initial_interval: 500ms
+      max_interval: 10s
+      max_elapsed_time: 30s
+      multiplier: 2
+      jitter: 0.2
+    disk_queue:
+      enabled: false
+      dir: data/causeway
+      max_bytes: 536870912
+      replay_interval: 1s
+
+  # A second backend over OTLP/gRPC:
+  # - name: secondary
+  #   type: otlpgrpc
+  #   endpoint: collector:4317
+  #   tls:
+  #     insecure: true
+
+log:
+  level: info
+  format: json
+
+shutdown_timeout: 30s

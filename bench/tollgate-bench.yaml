@@ -1,0 +1,11 @@
+# Config for bench/load.sh: production-like pipeline, backend is a second
+# Tollgate (or any OTLP/HTTP sink) on :14318.
+receivers:
+  grpc: {endpoint: 127.0.0.1:4317}
+  http: {endpoint: 127.0.0.1:4318}
+admin: {endpoint: 127.0.0.1:8888, pprof: true}
+sampling: {probability: 0.1}
+log: {level: warn}
+exporters:
+  - name: sink
+    endpoint: http://127.0.0.1:14318/v1/traces

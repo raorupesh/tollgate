@@ -1,0 +1,35 @@
+# Tollgate config used by deploy/docker-compose.yaml.
+# Inside a container the listeners must bind 0.0.0.0; auth is therefore on.
+receivers:
+  grpc:
+    endpoint: 0.0.0.0:4317
+  http:
+    endpoint: 0.0.0.0:4318
+
+auth:
+  enabled: true
+  tokens:
+    - tenant: demo
+      token_env: TOLLGATE_DEMO_TOKEN
+
+admin:
+  endpoint: 0.0.0.0:8888
+  auth_token_env: TOLLGATE_ADMIN_TOKEN
+
+rate_limit:
+  enabled: true
+  key: tenant
+  spans_per_second: 20000
+  burst: 40000
+
+sampling:
+  probability: 0.1
+
+exporters:
+  - name: backend
+    type: otlphttp
+    endpoint: http://backend:4318/v1/traces
+    disk_queue:
+      enabled: true
+      dir: /var/lib/tollgate/backend
+      max_bytes: 268435456

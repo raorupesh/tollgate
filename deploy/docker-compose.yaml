@@ -1,0 +1,73 @@
+# Local demo stack:
+#
+#   telemetrygen ──OTLP/gRPC──▶ tollgate ──OTLP/HTTP──▶ backend (collector, prints spans)
+#                                   │
+#                                   └── /metrics ◀── prometheus (http://localhost:9090)
+#
+# Run from the repo root:
+#   export TOLLGATE_DEMO_TOKEN=$(openssl rand -hex 24)
+#   export TOLLGATE_ADMIN_TOKEN=$(openssl rand -hex 24)
+#   docker compose -f deploy/docker-compose.yaml up --build
+#
+# To feed Causeway instead of the stand-in backend, point the exporter in
+# deploy/tollgate.docker.yaml at Causeway's OTLP/HTTP endpoint.
+
+name: tollgate
+
+services:
+  tollgate:
+    build:
+      context: ..
+      args:
+        VERSION: compose
+    command: ["-config", "/etc/tollgate/config.yaml"]
+    environment:
+      TOLLGATE_DEMO_TOKEN: ${TOLLGATE_DEMO_TOKEN:?set TOLLGATE_DEMO_TOKEN}
+      TOLLGATE_ADMIN_TOKEN: ${TOLLGATE_ADMIN_TOKEN:?set TOLLGATE_ADMIN_TOKEN}
+    volumes:
+      - ./tollgate.docker.yaml:/etc/tollgate/config.yaml:ro
+      - tollgate-data:/var/lib/tollgate
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+      - "127.0.0.1:8888:8888"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: [backend]
+    restart: unless-stopped
+
+  backend:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./backend-collector.yaml:/etc/otelcol/config.yaml:ro
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    command: ["--config.file=/etc/prometheus/prometheus.yml"]
+    secrets: [admin_token]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+
+  loadgen:
+    profiles: [load]
+    image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.167.0
+    command:
+      - traces
+      - --otlp-endpoint=tollgate:4317
+      - --otlp-insecure
+      - --otlp-header=Authorization="Bearer ${TOLLGATE_DEMO_TOKEN}"
+      - --rate=500
+      - --duration=5m
+      - --workers=4
+    depends_on: [tollgate]
+
+volumes:
+  tollgate-data:
+
+secrets:
+  admin_token:
+    environment: TOLLGATE_ADMIN_TOKEN

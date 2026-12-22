@@ -1,0 +1,15 @@
+# Stand-in trace backend for the demo stack: an OpenTelemetry Collector
+# that accepts OTLP/HTTP and prints a summary of what it receives.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+exporters:
+  debug:
+    verbosity: basic
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [debug]
