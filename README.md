@@ -1,0 +1,141 @@
+# Tollgate
+
+[![CI](https://github.com/raorupesh/tollgate/actions/workflows/ci.yml/badge.svg)](https://github.com/raorupesh/tollgate/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/raorupesh/tollgate/actions/workflows/codeql.yml/badge.svg)](https://github.com/raorupesh/tollgate/actions/workflows/codeql.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Go](https://img.shields.io/badge/go-1.27-00ADD8)
+
+**An OTLP trace gateway in Go.** Tollgate sits between your services and your trace backend.
+It accepts OTLP over gRPC and HTTP, **keeps 100% of error and slow traces**, samples the rest,
+**removes sensitive data** (including LLM prompts), and **pushes back instead of falling over**
+when the backend is overloaded.
+
+```mermaid
+flowchart LR
+  S[Services<br/>OTel SDKs] -- "OTLP gRPC :4317<br/>OTLP HTTP :4318" --> R
+  subgraph Tollgate
+    R[Receivers<br/>auth, size limits] --> Q[(Bounded<br/>queue)]
+    Q --> X[Redact] --> T[Tail sampler<br/>+ floor policy] --> B[Batcher]
+  end
+  B --> E1[(Causeway<br/>OTLP/HTTP)]
+  B --> E2[(Second backend)]
+  R -. "full → 429 + Retry-After" .-> S
+```
+
+## Features
+
+| | |
+|---|---|
+| **Ingest** | OTLP/gRPC and OTLP/HTTP (protobuf and JSON), gzip; size limits enforced *after* decompression; TLS/mTLS |
+| **Auth and quotas** | Bearer tokens mapped to tenants (checked before the body is read); per-tenant or per-service token buckets |
+| **Backpressure** | Bounded queues end to end. When full, clients get **retryable** 429 + `Retry-After` / `RESOURCE_EXHAUSTED` + `RetryInfo`, per the OTLP spec. Memory never grows unbounded. |
+| **Redaction** | Drop, HMAC-hash or redact attributes by key; mask emails, bearer tokens, JWTs and card numbers (IIN + **Luhn** validated); redact or truncate **GenAI prompt/completion** content |
+| **Tail sampling** | Keep every error trace, traces slower than the service's rolling **p99**, and debug-flagged traces; deterministic probabilistic sampling for the rest; hard memory caps; late-span decision cache |
+| **Causeway floor policy** | Guarantees ≥ N SERVER/CONSUMER spans per service per minute, spread across the minute, so RCA signals survive aggressive sampling |
+| **Export** | OTLP/HTTP and OTLP/gRPC with spec-correct retry classification, exponential backoff + jitter, optional **crash-safe disk queue** with replay |
+| **Operations** | Prometheus metrics, `/healthz`, `/readyz`, opt-in pprof, config **hot reload**, ordered graceful shutdown |
+
+## Quick start
+
+```sh
+# Build and run against the example config (listens on 127.0.0.1)
+go build -o bin/tollgate ./cmd/tollgate
+./bin/tollgate -config examples/tollgate.yaml
+
+# Send traces with any OTel SDK, or with telemetrygen:
+go install github.com/open-telemetry/opentelemetry-collector-contrib/cmd/telemetrygen@latest
+telemetrygen traces --otlp-insecure --otlp-endpoint 127.0.0.1:4317 --traces 100 --rate 0
+curl -s 127.0.0.1:8888/metrics | grep tollgate_receiver_spans_accepted
+```
+
+Demo stack with Docker (Tollgate + a stand-in backend + Prometheus + optional load):
+
+```sh
+export TOLLGATE_DEMO_TOKEN=$(openssl rand -hex 24) TOLLGATE_ADMIN_TOKEN=$(openssl rand -hex 24)
+docker compose -f deploy/docker-compose.yaml up --build                     # stack
+docker compose -f deploy/docker-compose.yaml --profile load up loadgen      # 500 traces/s
+```
+
+## Configuration
+
+One YAML file; secrets are referenced by env var or file, never inlined. Unknown keys are
+rejected, and `tollgate -validate` checks a file without starting the gateway. Sampling,
+redaction and rate limits reload live when the file changes.
+
+```yaml
+auth:
+  enabled: true
+  tokens: [{tenant: checkout, token_env: TOLLGATE_TOKEN_CHECKOUT}]
+sampling:
+  probability: 0.05            # errors, slow and debug traces are always kept
+  floor: {min_spans_per_minute: 5}
+exporters:
+  - name: causeway
+    endpoint: http://causeway:4318/v1/traces
+    disk_queue: {enabled: true}
+```
+
+See the fully commented [`examples/tollgate.yaml`](examples/tollgate.yaml) and
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+
+## Verified behaviour
+
+Every requirement maps to a test ([traceability matrix](docs/SDLC.md#requirements-traceability)).
+Highlights:
+
+- **Every error trace is kept at every sampling rate** (p = 0 … 1): `TestErrorTracesAlwaysKept`.
+- **No test PII string survives redaction** in names, attributes, events, links, nested values
+  or status messages: `TestNoPIISurvivesRedaction`, plus the `FuzzRedact` property fuzzer.
+- **Backend down:** clients get 429 + `Retry-After` with the queue held at its bound, and
+  traffic recovers on its own (`TestBackendOutageBackpressureAndRecovery`). With a disk queue,
+  data is buffered and replayed instead (`TestBackendOutageDiskQueue`).
+- **A trace that never ends** cannot exhaust memory: `TestTraceThatNeverEnds`.
+- End-to-end tests run the real gateway over both transports with `goleak`; CI runs everything
+  under `-race`.
+
+Performance (laptop, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)): **~89k spans/s per core**
+through decode → redact → regroup → encode. A profiling pass cut hot-path allocations by
+**45%**. In a real-binary load test, 68k spans passed through with zero rejections at 41 MB RSS.
+
+## Documentation
+
+| Doc | |
+|---|---|
+| [Architecture](docs/ARCHITECTURE.md) | components, data flow, backpressure, sampling state machine, shutdown, memory bounds |
+| [Sampling approach](docs/SAMPLING.md) | policies, the floor algorithm, the accuracy experiment |
+| [Threat model](docs/THREAT_MODEL.md) | STRIDE per trust boundary, controls mapped to code and tests |
+| [Operations](docs/OPERATIONS.md) | metrics, alerts, runbooks, capacity, hardening checklist |
+| [Configuration](docs/CONFIGURATION.md) | rules, secrets, hot reload |
+| [Benchmarks](docs/BENCHMARKS.md) | method and results, optimisation case study |
+| [SDLC](docs/SDLC.md) | workflow, CI/CD, testing strategy, release, traceability |
+| [ADRs](docs/adr/) | design decisions and trade-offs |
+
+## Why not just use the OpenTelemetry Collector?
+
+**For production, use the Collector.** Its contrib distribution already has tail-sampling,
+redaction and memory-limiting processors, a large community, and years of hardening.
+
+Tollgate exists for two reasons:
+
+1. **To understand how such a pipeline works inside:** bounded queues, retry semantics,
+   memory caps, graceful drain, and where backpressure really comes from.
+2. **To test a Causeway-specific sampling policy** (the per-service floor) and measure its
+   effect on root-cause accuracy ([experiment design](docs/SAMPLING.md#experiment-does-sampling-hurt-root-cause-accuracy)).
+
+A natural next step is to port the floor policy to a custom Collector processor (built with
+`ocb`).
+
+## Project status
+
+Core gateway: complete and tested. Open items: per-core throughput numbers on dedicated
+hardware, the sampling-vs-accuracy experiment against Causeway, a Helm chart, and a Collector
+processor port. See [CHANGELOG.md](CHANGELOG.md).
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Please report vulnerabilities privately, as described
+in [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE)
