@@ -1,0 +1,26 @@
+# Build outputs
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+coverage.html
+
+# Runtime data (disk queue)
+/data/
+
+# Local configs and secrets
+*.local.yaml
+.env
+.env.*
+*.pem
+*.key
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Personal planning notes (not part of the project)
+/03-tollgate.md
