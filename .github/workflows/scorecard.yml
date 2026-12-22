@@ -11,6 +11,8 @@ permissions: read-all
 
 jobs:
   analysis:
+    # Needs a public repo (or GitHub Advanced Security); skipped while private.
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     permissions:
       security-events: write
