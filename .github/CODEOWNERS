@@ -1,0 +1,10 @@
+# Default owner for everything in the repository.
+*                       @raorupesh
+
+# Security-sensitive areas: changes here need an explicit owner review.
+/internal/auth/         @raorupesh
+/internal/pipeline/redact.go     @raorupesh
+/internal/pipeline/creditcard.go @raorupesh
+/internal/tlsutil/      @raorupesh
+/.github/workflows/     @raorupesh
+/Dockerfile             @raorupesh

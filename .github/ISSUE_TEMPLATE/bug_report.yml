@@ -1,0 +1,33 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security issues:** do not file them here. See [SECURITY.md](../blob/main/SECURITY.md).
+        Remove tokens and personal data from configs and logs before pasting.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Config (redacted), commands, and the client used (SDK, telemetrygen, ...).
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and metrics
+      render: shell
+  - type: input
+    id: version
+    attributes:
+      label: Tollgate version (`tollgate -version`)
+    validations:
+      required: true
