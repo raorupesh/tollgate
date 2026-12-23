@@ -310,3 +310,28 @@ func TestRunTicksAndStops(t *testing.T) {
 		t.Fatal("Run did not decide the trace")
 	}
 }
+
+// A hot-reloaded tick_interval must apply at once, not after one more tick
+// at the old interval.
+func TestRunAppliesReloadedTickInterval(t *testing.T) {
+	cfg := testSamplingConfig()
+	cfg.DecisionWait = time.Millisecond
+	cfg.TickInterval = time.Hour // would never tick during the test
+	col := &collector{}
+	s := NewTailSampler(cfg, col.sink, telemetry.NewMetrics())
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() { s.Run(context.Background(), stop); close(done) }()
+	defer func() { close(stop); <-done }()
+
+	cfg.TickInterval = 5 * time.Millisecond
+	s.Update(cfg)
+	add(t, s, testutil.Resource("svc", testutil.Span(testutil.TraceID(7), 0, "root", testutil.WithError())))
+	deadline := time.Now().Add(5 * time.Second)
+	for col.traces()[tid(7)] != 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if col.traces()[tid(7)] != 1 {
+		t.Fatal("trace not decided: the reloaded tick interval was not applied")
+	}
+}

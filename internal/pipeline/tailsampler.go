@@ -53,6 +53,9 @@ type TailSampler struct {
 	latency   *latencyTracker
 	floor     *floorPolicy
 	rnd       *rand.Rand
+	// reconfigured wakes Run after Update so a new tick_interval applies
+	// immediately rather than after one tick at the old interval.
+	reconfigured chan struct{}
 
 	sink    Sink
 	metrics *telemetry.Metrics
@@ -79,17 +82,33 @@ func NewTailSampler(cfg config.SamplingConfig, sink Sink, m *telemetry.Metrics) 
 		sink:    sink,
 		metrics: m,
 		now:     time.Now,
+
+		reconfigured: make(chan struct{}, 1),
 	}
 }
 
 // Update applies a new sampling config (hot reload).
 func (s *TailSampler) Update(cfg config.SamplingConfig) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.cfg = cfg
 	s.cache.resize(cfg.DecisionCacheSize, cfg.DecisionCacheTTL)
 	s.latency.update(cfg.Latency)
 	s.floor.update(cfg.Floor)
+	s.mu.Unlock()
+	select {
+	case s.reconfigured <- struct{}{}:
+	default: // a wake-up is already pending
+	}
+}
+
+// tickInterval returns the configured tick interval (1s if unset).
+func (s *TailSampler) tickInterval() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cfg.TickInterval <= 0 {
+		return time.Second
+	}
+	return s.cfg.TickInterval
 }
 
 // Add buffers spans. Spans of already-decided traces, and spans of traces
@@ -146,14 +165,10 @@ func (s *TailSampler) Add(ctx context.Context, in []spans.Span) error {
 }
 
 // Run decides due traces every TickInterval until stop is closed. Kept
-// spans are sent to the sink with ctx.
+// spans are sent to the sink with ctx. A hot-reloaded TickInterval takes
+// effect immediately.
 func (s *TailSampler) Run(ctx context.Context, stop <-chan struct{}) {
-	s.mu.Lock()
-	interval := s.cfg.TickInterval
-	s.mu.Unlock()
-	if interval <= 0 {
-		interval = time.Second
-	}
+	interval := s.tickInterval()
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -162,6 +177,11 @@ func (s *TailSampler) Run(ctx context.Context, stop <-chan struct{}) {
 			return
 		case <-ctx.Done():
 			return
+		case <-s.reconfigured:
+			if d := s.tickInterval(); d != interval {
+				interval = d
+				t.Reset(d)
+			}
 		case <-t.C:
 			if out := s.Tick(); len(out) > 0 {
 				_ = s.sink(ctx, out) // sink errors are counted downstream
