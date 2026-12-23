@@ -37,7 +37,7 @@ lint: ## golangci-lint + gofmt + vet
 	golangci-lint run
 
 vuln: ## Scan dependencies for known vulnerabilities
-	go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+	go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
 docker: ## Build the container image
 	docker build --build-arg VERSION=$(VERSION) -t tollgate:$(VERSION) .
