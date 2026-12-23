@@ -8,6 +8,7 @@ package spans
 
 import (
 	"encoding/hex"
+	"unicode/utf8"
 
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
@@ -86,14 +87,23 @@ func ServiceName(r *resourcepb.Resource) string {
 	for _, kv := range r.GetAttributes() {
 		if kv.GetKey() == "service.name" {
 			if s := kv.GetValue().GetStringValue(); s != "" {
-				if len(s) > maxServiceNameLen {
-					s = s[:maxServiceNameLen]
-				}
-				return s
+				return truncateRunes(s, maxServiceNameLen)
 			}
 		}
 	}
 	return UnknownService
+}
+
+// truncateRunes cuts s to at most n bytes without splitting a UTF-8
+// sequence, so a truncated name is still valid UTF-8.
+func truncateRunes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // Flatten converts a request into Spans. Resources and scopes are shared
