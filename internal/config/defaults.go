@@ -153,8 +153,9 @@ func (c *Config) applyExporterDefaults() {
 		if r.Multiplier == 0 {
 			r.Multiplier = 2
 		}
-		if r.Jitter == 0 {
-			r.Jitter = 0.2
+		if r.Jitter == nil {
+			j := 0.2
+			r.Jitter = &j
 		}
 		d := &e.DiskQueue
 		if d.Dir == "" && e.Name != "" {

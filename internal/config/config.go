@@ -276,8 +276,10 @@ type RetryConfig struct {
 	MaxInterval     time.Duration `yaml:"max_interval"`
 	MaxElapsedTime  time.Duration `yaml:"max_elapsed_time"`
 	Multiplier      float64       `yaml:"multiplier"`
-	// Jitter is the +/- fraction applied to each interval (0..1).
-	Jitter float64 `yaml:"jitter"`
+	// Jitter is the +/- fraction applied to each interval (0..1, default
+	// 0.2). A pointer so that an explicit 0 (no jitter) is not mistaken for
+	// "unset".
+	Jitter *float64 `yaml:"jitter"`
 }
 
 // DiskQueueConfig enables spilling failed batches to disk.

@@ -73,7 +73,10 @@ func (b *backoff) next(serverDelay time.Duration) time.Duration {
 	if base > float64(b.cfg.MaxInterval) {
 		base = float64(b.cfg.MaxInterval)
 	}
-	j := b.cfg.Jitter
+	j := 0.0
+	if b.cfg.Jitter != nil {
+		j = *b.cfg.Jitter
+	}
 	d := base * (1 - j + 2*j*b.rnd())
 	if d < 0 {
 		d = 0

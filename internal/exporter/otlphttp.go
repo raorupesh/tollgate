@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/protobuf/proto"
@@ -80,6 +81,9 @@ func buildHeaders(cfg config.ExporterConfig) (http.Header, error) {
 		v, ok := os.LookupEnv(env)
 		if !ok || v == "" {
 			return nil, fmt.Errorf("exporter %s: header %s: environment variable %s is empty or unset", cfg.Name, k, env)
+		}
+		if !config.ValidHeaderValue(v) {
+			return nil, fmt.Errorf("exporter %s: header %s: environment variable %s contains control characters", cfg.Name, k, env)
 		}
 		h.Set(k, v)
 	}
@@ -193,7 +197,11 @@ func truncateForLog(b []byte) string {
 		return r
 	}, s)
 	if len(s) > n {
-		s = s[:n] + "…"
+		cut := n
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut-- // never split a multi-byte character
+		}
+		s = s[:cut] + "…"
 	}
 	return s
 }

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.yaml.in/yaml/v3"
 )
 
 const minimal = `
@@ -126,5 +128,69 @@ func TestIsLoopback(t *testing.T) {
 		if got := IsLoopback(ep); got != want {
 			t.Errorf("IsLoopback(%q) = %v, want %v", ep, got, want)
 		}
+	}
+}
+
+func TestParseRetryJitterZeroIsPreserved(t *testing.T) {
+	cfg, err := Parse([]byte(minimal + "    retry:\n      jitter: 0\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j := cfg.Exporters[0].Retry.Jitter; j == nil || *j != 0 {
+		t.Errorf("retry.jitter: 0 must disable jitter, got %v", j)
+	}
+	cfg, err = Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j := cfg.Exporters[0].Retry.Jitter; j == nil || *j != 0.2 {
+		t.Errorf("unset retry.jitter should default to 0.2, got %v", j)
+	}
+}
+
+func TestValidateHeadersAndPorts(t *testing.T) {
+	cases := map[string]string{
+		"bad header name":   minimal + "    headers: {\"X Bad\": v}\n",
+		"reserved prefix":   minimal + "    headers: {grpc-timeout: 1S}\n",
+		"CRLF in value":     minimal + "    headers: {X-Tenant: \"a\\r\\nInjected: 1\"}\n",
+		"env header name":   minimal + "    headers_from_env: {\"bad:name\": SOME_ENV}\n",
+		"empty env name":    minimal + "    headers_from_env: {X-Key: \"\"}\n",
+		"non-numeric port":  minimal + "admin: {endpoint: \"127.0.0.1:http\"}\n",
+		"port out of range": minimal + "admin: {endpoint: \"127.0.0.1:70000\"}\n",
+	}
+	for name, doc := range cases {
+		if _, err := Parse([]byte(doc)); err == nil {
+			t.Errorf("%s: expected a validation error", name)
+		}
+	}
+	if _, err := Parse([]byte(minimal + "    headers: {X-Scope-OrgID: team-a}\n")); err != nil {
+		t.Errorf("valid header rejected: %v", err)
+	}
+}
+
+// The reference config documents every default; this keeps it honest.
+func TestExampleConfigMatchesDefaults(t *testing.T) {
+	ex, err := Load(filepath.Join("..", "..", "examples", "tollgate.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	def := Default()
+	marshal := func(v any) string {
+		b, err := yaml.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	exExporters := ex.Exporters
+	ex.Exporters, def.Exporters = nil, nil
+	if got, want := marshal(ex), marshal(def); got != want {
+		t.Errorf("examples/tollgate.yaml differs from Default():\n--- example\n%s\n--- default\n%s", got, want)
+	}
+	// The example exporter must show the exporter defaults.
+	bare := &Config{Exporters: []ExporterConfig{{Name: exExporters[0].Name, Endpoint: exExporters[0].Endpoint}}}
+	bare.applyExporterDefaults()
+	if got, want := marshal(exExporters[0]), marshal(bare.Exporters[0]); got != want {
+		t.Errorf("example exporter differs from exporter defaults:\n--- example\n%s\n--- default\n%s", got, want)
 	}
 }

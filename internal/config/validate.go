@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -332,9 +333,23 @@ func (e ExporterConfig) validate(p string) []error {
 	if (e.TLS.CertFile == "") != (e.TLS.KeyFile == "") {
 		add(".tls: cert_file and key_file must be set together")
 	}
-	for h := range e.Headers {
+	for h, v := range e.Headers {
 		if strings.EqualFold(h, "authorization") {
 			add(".headers: put secrets such as %q in headers_from_env, not in the config file", h)
+		}
+		if err := validateHeaderName(h); err != nil {
+			add(".headers: %v", err)
+		}
+		if !ValidHeaderValue(v) {
+			add(".headers[%q]: value must not contain control characters", h)
+		}
+	}
+	for h, env := range e.HeadersFromEnv {
+		if err := validateHeaderName(h); err != nil {
+			add(".headers_from_env: %v", err)
+		}
+		if env == "" {
+			add(".headers_from_env[%q]: environment variable name is empty", h)
 		}
 	}
 	if e.Workers < 1 || e.Workers > 256 {
@@ -351,7 +366,7 @@ func (e ExporterConfig) validate(p string) []error {
 		if r.Multiplier < 1 {
 			add(".retry.multiplier must be >= 1")
 		}
-		if r.Jitter < 0 || r.Jitter > 1 {
+		if r.Jitter != nil && (*r.Jitter < 0 || *r.Jitter > 1) {
 			add(".retry.jitter must be in [0, 1]")
 		}
 	}
@@ -387,15 +402,39 @@ func validateTLSServer(p string, t TLSServerConfig) []error {
 }
 
 func validateHostPort(s string) error {
-	host, port, err := net.SplitHostPort(s)
+	_, port, err := net.SplitHostPort(s)
 	if err != nil {
 		return fmt.Errorf("%q is not host:port: %w", s, err)
 	}
-	_ = host
-	if port == "" {
-		return fmt.Errorf("%q has no port", s)
+	if n, err := strconv.Atoi(port); err != nil || n < 0 || n > 65535 {
+		return fmt.Errorf("%q: port must be a number from 0 to 65535", s)
 	}
 	return nil
+}
+
+// headerName matches names that are valid both as HTTP header field names
+// and as gRPC metadata keys (after lowercasing).
+var headerName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+
+func validateHeaderName(h string) error {
+	if !headerName.MatchString(h) {
+		return fmt.Errorf("header name %q must match %s", h, headerName)
+	}
+	if strings.HasPrefix(strings.ToLower(h), "grpc-") {
+		return fmt.Errorf("header name %q uses the reserved grpc- prefix", h)
+	}
+	return nil
+}
+
+// ValidHeaderValue reports whether v can be sent as an HTTP header or gRPC
+// metadata value: no control characters (CR/LF would split headers).
+func ValidHeaderValue(v string) bool {
+	for i := 0; i < len(v); i++ {
+		if c := v[i]; c < 0x20 && c != '\t' || c == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // IsLoopback reports whether a host:port endpoint only listens on loopback.

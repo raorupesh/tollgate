@@ -10,10 +10,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
@@ -392,7 +394,7 @@ func TestClassifyGRPC(t *testing.T) {
 }
 
 func TestBackoffGrowsAndCaps(t *testing.T) {
-	b := newBackoff(config.RetryConfig{InitialInterval: 100 * time.Millisecond, MaxInterval: time.Second, Multiplier: 2, Jitter: 0})
+	b := newBackoff(config.RetryConfig{InitialInterval: 100 * time.Millisecond, MaxInterval: time.Second, Multiplier: 2})
 	want := []time.Duration{100, 200, 400, 800, 1000, 1000}
 	for i, w := range want {
 		if got := b.next(0); got != w*time.Millisecond {
@@ -429,5 +431,16 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 	}
 	if hit.Load() {
 		t.Fatal("redirect was followed")
+	}
+}
+
+func TestTruncateForLogKeepsValidUTF8(t *testing.T) {
+	in := []byte(strings.Repeat("x", 255) + "€€\nline2")
+	got := truncateForLog(in)
+	if !utf8.ValidString(got) || strings.ContainsAny(got, "\r\n") {
+		t.Fatalf("invalid log string %q", got)
+	}
+	if !strings.HasSuffix(got, "…") || len(got) > 256+len("…") {
+		t.Errorf("not truncated as expected: len %d", len(got))
 	}
 }
