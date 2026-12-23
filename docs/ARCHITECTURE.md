@@ -16,7 +16,9 @@ overloaded.
 - [Startup, hot reload and shutdown](#startup-hot-reload-and-shutdown)
 - [Package map](#package-map)
 
-Design decisions and their trade-offs are recorded as ADRs in [`adr/`](adr/).
+Step-by-step diagrams of each workflow are in [WORKFLOWS.md](WORKFLOWS.md), and ER diagrams
+of the data Tollgate handles are in [DATA_MODEL.md](DATA_MODEL.md). Design decisions and their
+trade-offs are recorded as ADRs in [`adr/`](adr/).
 
 ## System context
 

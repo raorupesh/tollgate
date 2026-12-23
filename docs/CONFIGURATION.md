@@ -1,13 +1,23 @@
 # Configuration
 
 The fully commented reference is [`examples/tollgate.yaml`](../examples/tollgate.yaml), which
-shows every key at its default value. A CI test loads it, so it cannot drift from the code.
+shows every key at its default value. A test (`TestExampleConfigMatchesDefaults`) compares it
+with the built-in defaults, so it cannot drift from the code. The schema is drawn as an ER
+diagram in [DATA_MODEL.md](DATA_MODEL.md#3-configuration-schema).
 
 ## Rules
 
 - YAML, at most 1 MiB. **Unknown keys are rejected**, so a typo fails startup instead of
   silently falling back to a default.
 - Every field is validated at startup and on reload, and all errors are reported at once.
+- Keys you omit keep their defaults. **Lists replace the default list instead of extending
+  it**: if you set `redaction.attributes`, include the default header-dropping and hashing
+  rules you still want (copy them from the example file).
+- An explicit `0` or `false` is kept. For example `exporters[].retry.jitter: 0` disables
+  jitter, and `retry.enabled: false` disables retries.
+- Exporter header names must be HTTP tokens (letters, digits, `-`, `_`, `.`) without the
+  reserved `grpc-` prefix, and values must not contain control characters, so a header can
+  never be split or injected.
 - **Secrets are never written in the file.** Reference them instead:
 
   | Secret | Config key |
@@ -29,7 +39,7 @@ shows every key at its default value. A CI test loads it, so it cannot drift fro
 | `pipeline` | restart | queue bounds, workers, `retry_after` |
 | `rate_limit` | **live** | limits, key mode, overrides |
 | `redaction` | **live** | rules are recompiled and swapped atomically |
-| `sampling` | **live** | probability, policies, floor, caps |
+| `sampling` | **live** | probability, policies, floor, caps, `tick_interval` (applies at once) |
 | `batch` | restart | |
 | `exporters` | restart | |
 | `log` | restart | |

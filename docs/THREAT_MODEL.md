@@ -68,6 +68,7 @@ values to get fresh buckets. Use `key: tenant` with authentication for abuse res
 | Missing secret silently disables auth | A referenced env var or file that is empty or missing is a **startup error**. |
 | Typos silently weaken config | Unknown YAML keys are rejected, and every field is range-checked. A hot reload with an invalid file is rejected and the old config is kept. |
 | Oversized config file | Capped at 1 MiB. |
+| Header injection towards backends | Exporter header names must be HTTP tokens and values (including those read from env vars) must not contain control characters. |
 
 ### TB3: admin endpoint
 
@@ -107,6 +108,7 @@ values to get fresh buckets. Use `key: tenant` with authentication for abuse res
 | Risk | Rationale / mitigation |
 |---|---|
 | Redaction is pattern-based and cannot catch every form of PII (names, addresses, free text) | Use key rules for known-sensitive attributes and custom patterns; GenAI content is redacted wholesale by default. |
+| Value detectors scan text, not binary `bytes` attribute values | Key rules still apply to `bytes` values; add a `drop` or `redact` rule for any binary attribute that may carry sensitive data. |
 | Accepted-but-unexported data is lost on crash (memory queue) | Same contract as the Collector's in-memory queue. Enable the disk queue to narrow the window. |
 | At-least-once replay can duplicate batches | Trace backends tolerate duplicate spans (same IDs). |
 | Without auth, anyone who can reach the port can write data | Default bind is loopback, and startup warns when exposed without auth. |

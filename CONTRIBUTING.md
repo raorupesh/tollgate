@@ -1,7 +1,9 @@
 # Contributing to Tollgate
 
 Thanks for helping. This guide covers the development workflow; the full SDLC (branching,
-reviews, CI gates, releases) is described in [docs/SDLC.md](docs/SDLC.md).
+reviews, CI gates, releases) is described in [docs/SDLC.md](docs/SDLC.md), and the change
+workflow is drawn in [docs/WORKFLOWS.md](docs/WORKFLOWS.md#change-and-release). Everyone taking
+part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Prerequisites
 

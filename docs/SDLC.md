@@ -98,7 +98,8 @@ actions and base images current.
 - [ ] `make lint test` pass locally; CI green
 - [ ] Any new buffer or map keyed by client data is capped, metered and tested at its cap
 - [ ] Any new drop path increments a counter with a reason
-- [ ] Docs updated: README / ARCHITECTURE / CONFIGURATION / OPERATIONS / example config
+- [ ] Docs updated: README / ARCHITECTURE / WORKFLOWS / DATA_MODEL / CONFIGURATION / OPERATIONS /
+      example config; Mermaid diagrams render
 - [ ] Threat model reviewed if a trust boundary, input or storage changed
 - [ ] `CHANGELOG.md` updated
 - [ ] Reviewed and approved by a code owner
@@ -126,7 +127,7 @@ Requirements from the project specification, mapped to implementation and verifi
 | R2 | Accept OTLP/HTTP: protobuf, JSON, gzip | `receiver/http.go`, `otlpjson` | `TestHTTPAcceptsProtoJSONAndGzip`, `FuzzDecodeOTLPJSON` |
 | R3 | Request size limits | `receiver/http.go`, `grpc.MaxRecvMsgSize` | `TestHTTPRejections` (too large, zip bomb), `TestGRPCMessageTooLarge` |
 | R4 | Bearer-token auth | `auth`, receiver auth before decode | `auth_test.go`, `TestHTTPRejections` |
-| R5 | YAML config with validation | `config` | `config_test.go`, `TestExampleConfigsAreValid` |
+| R5 | YAML config with validation | `config` | `config_test.go`, `TestExampleConfigsAreValid`, `TestExampleConfigMatchesDefaults`, `TestValidateHeadersAndPorts` |
 | R6 | OTLP/HTTP exporter to Causeway | `exporter/otlphttp.go` | `TestHTTPExportSuccessProtoAndJSON`, e2e |
 | R7 | Second backend over OTLP | `exporter/otlpgrpc.go`, fan-out | `TestClassifyGRPC`, smoke test (gRPC exporter → gateway B) |
 | R8 | Graceful shutdown drains in-flight batches | `app.Shutdown` | `TestGracefulShutdownDrains`, `TestShutdownDeadlineSpillsInFlight` |
@@ -144,7 +145,7 @@ Requirements from the project specification, mapped to implementation and verifi
 | R20 | Memory cap with eviction; decision cache for late spans | `tailsampler.go`, `decisioncache.go` | `TestMemoryCapEvictsOldest`, `TestTraceThatNeverEnds`, `TestDecisionWaitAndLateSpans` |
 | R21 | Causeway floor: ≥ N SERVER/CONSUMER spans per (service, minute), chosen uniformly | `pipeline/floor.go` | `TestFloorGuaranteesMinimumPerMinute`, `TestFloorSpreadsAcrossTheMinute`, `TestFloorKeepsAllWhenTrafficBelowFloor` |
 | R22 | Fuzz tests `FuzzRedact`, `FuzzDecodeOTLPJSON` | | CI fuzz job |
-| R23 | Config hot reload (sampling, redaction) | `config/reload.go`, `app.Reload` | `TestWatcherAppliesValidAndRejectsInvalid`, e2e `TestHotReloadSampling` |
+| R23 | Config hot reload (sampling, redaction) | `config/reload.go`, `app.Reload` | `TestWatcherAppliesValidAndRejectsInvalid`, `TestRunAppliesReloadedTickInterval`, e2e `TestHotReloadSampling` |
 | R24 | Done-when: every error trace kept at every sampling rate | | `TestErrorTracesAlwaysKept` (p = 0 … 1) |
 | R25 | Done-when: no test PII string survives redaction | | `TestNoPIISurvivesRedaction`, `FuzzRedact` |
 | R26 | Done-when: backend down → Retry-After or disk buffer, bounded memory, self-recovery | | `TestBackendOutageBackpressureAndRecovery`, `TestBackendOutageDiskQueue` |

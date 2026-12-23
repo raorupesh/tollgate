@@ -22,6 +22,10 @@ flags. Signals: `SIGINT` and `SIGTERM` trigger a graceful drain bounded by
 `shutdown_timeout`. Set your orchestrator's grace period a few seconds **longer** than that
 (for example `terminationGracePeriodSeconds: 40` for the default 30s).
 
+The container image runs `tollgate -config /etc/tollgate/tollgate.yaml`, and that built-in file
+is the loopback-only reference config. Mount your own config over it (or pass `-config`);
+inside a container the receivers must bind `0.0.0.0`, so enable `auth` too.
+
 ## Endpoints
 
 | Endpoint | Port | Purpose |
@@ -46,18 +50,23 @@ All metrics carry the `tollgate_` prefix.
 | `receiver_requests_total{transport,outcome}` | counter | spot auth (`unauthenticated`), decode and size errors |
 | `tenant_spans_total{tenant,outcome}` | counter | see per-tenant usage and throttling |
 | `queue_spans`, `queue_requests`, `queue_capacity_*` | gauge | track ingest queue utilisation |
+| `pipeline_processed_spans_total`, `pipeline_errors_total` | counter | see worker throughput and dropped requests (panics, hand-off failures) |
 | `sampler_traces_total{decision,reason}` | counter | see why traces are kept or dropped |
 | `sampler_buffered_spans`, `sampler_buffered_traces` | gauge | track tail-sampler memory |
 | `sampler_evictions_total` | counter | see whether the sampler cap is too small for the traffic |
 | `sampler_late_spans_total{decision}` | counter | judge whether `decision_wait` is too short |
 | `sampler_floor_kept_traces_total` | counter | see how much the floor adds |
+| `sampler_spans_total{decision}` | counter | see the span-level keep ratio |
 | `redactions_total{rule,action}` | counter | confirm redaction rules fire |
+| `batches_flushed_total{trigger}`, `batch_spans` | counter/histogram | see why batches flush and how full they are |
 | `exporter_spans_exported_total{exporter}` | counter | see the export rate |
 | `exporter_spans_failed_total{exporter,reason}` | counter | see data loss by reason |
 | `exporter_request_duration_seconds{exporter,result}` | histogram | measure backend latency |
 | `exporter_retries_total{exporter}`, `exporter_healthy{exporter}` | counter/gauge | see backend health |
+| `exporter_queue_batches{exporter}` | gauge | see batches waiting for an export worker |
 | `diskqueue_bytes`, `diskqueue_batches`, `diskqueue_spilled_total`, `diskqueue_replayed_total`, `diskqueue_dropped_total{reason}` | | track the outage buffer |
 | `config_reloads_total{result}` | counter | catch failed hot reloads |
+| `build_info{version,goversion}` | gauge | see which version is running |
 | `go_*`, `process_*` | | track GC, memory, goroutines and CPU |
 
 ### Suggested alerts

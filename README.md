@@ -38,14 +38,16 @@ flowchart LR
 ## Quick start
 
 ```sh
-# Build and run against the example config (listens on 127.0.0.1)
+# Build and run against the example config (listens on 127.0.0.1).
+# Its exporter points at http://localhost:4319/v1/traces: change the endpoint to your
+# backend, or use the Docker demo below, which includes one.
 go build -o bin/tollgate ./cmd/tollgate
 ./bin/tollgate -config examples/tollgate.yaml
 
 # Send traces with any OTel SDK, or with telemetrygen:
 go install github.com/open-telemetry/opentelemetry-collector-contrib/cmd/telemetrygen@latest
 telemetrygen traces --otlp-insecure --otlp-endpoint 127.0.0.1:4317 --traces 100 --rate 0
-curl -s 127.0.0.1:8888/metrics | grep tollgate_receiver_spans_accepted
+curl -s 127.0.0.1:8888/metrics | grep tollgate_receiver_spans_accepted_total
 ```
 
 Demo stack with Docker (Tollgate + a stand-in backend + Prometheus + optional load):
@@ -55,6 +57,10 @@ export TOLLGATE_DEMO_TOKEN=$(openssl rand -hex 24) TOLLGATE_ADMIN_TOKEN=$(openss
 docker compose -f deploy/docker-compose.yaml up --build                     # stack
 docker compose -f deploy/docker-compose.yaml --profile load up loadgen      # 500 traces/s
 ```
+
+The image's built-in config is the loopback-only reference config, so a bare `docker run`
+is not reachable from outside the container. Mount your own config that binds `0.0.0.0` with
+`auth.enabled: true`, as [`deploy/tollgate.docker.yaml`](deploy/tollgate.docker.yaml) does.
 
 ## Configuration
 
@@ -95,13 +101,15 @@ Highlights:
 
 Performance (laptop, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)): **~89k spans/s per core**
 through decode → redact → regroup → encode. A profiling pass cut hot-path allocations by
-**45%**. In a real-binary load test, 68k spans passed through with zero rejections at 41 MB RSS.
+**45%**. In a real-binary load test, 68k spans passed through with zero rejections at a 41 MB working set.
 
 ## Documentation
 
 | Doc | |
 |---|---|
 | [Architecture](docs/ARCHITECTURE.md) | components, data flow, backpressure, sampling state machine, shutdown, memory bounds |
+| [Workflows](docs/WORKFLOWS.md) | step-by-step diagrams: startup, admission, redaction, sampling, floor, export/retry, disk queue, hot reload, release |
+| [Data model](docs/DATA_MODEL.md) | ER diagrams: OTLP model, runtime entities and their bounds, configuration schema |
 | [Sampling approach](docs/SAMPLING.md) | policies, the floor algorithm, the accuracy experiment |
 | [Threat model](docs/THREAT_MODEL.md) | STRIDE per trust boundary, controls mapped to code and tests |
 | [Operations](docs/OPERATIONS.md) | metrics, alerts, runbooks, capacity, hardening checklist |

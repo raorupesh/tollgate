@@ -36,3 +36,16 @@ All notable changes to this project are documented here. The format follows
   Compose stack.
 - CI: lint, race tests with coverage, fuzzing, benchmarks, govulncheck, CodeQL, OpenSSF
   Scorecard, dependency review, container build and Trivy scan.
+- Docs: workflow diagrams for every pipeline stage (`docs/WORKFLOWS.md`) and ER diagrams of
+  the OTLP model, runtime entities and config schema (`docs/DATA_MODEL.md`).
+
+### Fixed
+
+- A hot-reloaded `sampling.tick_interval` now applies immediately; it was ignored until restart.
+- `exporters[].retry.jitter: 0` is honoured; it was silently replaced by the 0.2 default.
+- Exporter header names and values are validated, so a malformed header fails at startup
+  instead of making every export fail and retry.
+- Endpoint ports must be numeric and within 0–65535.
+- Long `service.name` values and backend error messages are truncated without splitting
+  UTF-8 characters.
+- CI pins `govulncheck` to a fixed version, and `go.mod` pins the patched Go toolchain.
