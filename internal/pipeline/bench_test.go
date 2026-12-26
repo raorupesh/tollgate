@@ -2,12 +2,14 @@ package pipeline
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/raorupesh/tollgate/internal/config"
 	"github.com/raorupesh/tollgate/internal/spans"
 	"github.com/raorupesh/tollgate/internal/telemetry"
 	"github.com/raorupesh/tollgate/internal/testutil"
@@ -81,8 +83,36 @@ func BenchmarkTailSamplerAdd(b *testing.B) {
 		// Forget decisions so the next iteration buffers again instead of
 		// taking the (much cheaper) late-span cache-hit path.
 		b.StopTimer()
-		s.cache = newDecisionCache(cfg.DecisionCacheSize, cfg.DecisionCacheTTL)
+		for _, sh := range s.shards {
+			sh.cache = newDecisionCache(sh.cfg.DecisionCacheSize, sh.cfg.DecisionCacheTTL)
+		}
 		b.StartTimer()
 	}
 	b.ReportMetric(float64(b.N*len(in))/b.Elapsed().Seconds(), "spans/s")
+}
+
+// BenchmarkTailSamplerAddParallel measures the sampler under concurrent
+// workers. Run with -cpu=1,2,4,8; compare shards=1 with the default.
+func BenchmarkTailSamplerAddParallel(b *testing.B) {
+	for _, shards := range []int{1, 0} {
+		name := "shards=auto"
+		if shards == 1 {
+			name = "shards=1"
+		}
+		b.Run(name, func(b *testing.B) {
+			cfg := config.Default().Sampling
+			cfg.Shards = shards
+			s := NewTailSampler(cfg, func(context.Context, []spans.Span) error { return nil }, telemetry.NewMetrics())
+			var ctr atomic.Uint64
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					id := testutil.TraceID(ctr.Add(1))
+					rs := testutil.Resource("svc", testutil.Span(id, 0, "root", testutil.WithKind(tracepb.Span_SPAN_KIND_SERVER)))
+					_ = s.Add(context.Background(), spans.Flatten([]*tracepb.ResourceSpans{rs}))
+				}
+			})
+			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "spans/s")
+		})
+	}
 }

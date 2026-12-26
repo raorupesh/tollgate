@@ -79,7 +79,9 @@ func Default() *Config {
 		Sampling: SamplingConfig{
 			Enabled:           true,
 			DecisionWait:      10 * time.Second,
+			MaxDecisionWait:   30 * time.Second,
 			TickInterval:      time.Second,
+			Shards:            0, // 0 = GOMAXPROCS
 			MaxTraces:         50_000,
 			MaxSpans:          200_000,
 			DecisionCacheSize: 100_000,
@@ -135,6 +137,9 @@ func (c *Config) applyExporterDefaults() {
 		}
 		if e.QueueSize == 0 {
 			e.QueueSize = 16
+		}
+		if e.QueueFullPolicy == "" {
+			e.QueueFullPolicy = "block"
 		}
 		r := &e.Retry
 		if r.Enabled == nil {

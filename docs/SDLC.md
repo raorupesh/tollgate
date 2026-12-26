@@ -51,8 +51,8 @@ gitGraph
   ([CODEOWNERS](../.github/CODEOWNERS)).
 
 Recommended branch protection for `main`: require a PR, 1 approval, a code-owner review,
-these status checks (Lint, Test, Fuzz, Vulnerability scan, Container build + scan, CodeQL),
-linear history, and no force pushes.
+these status checks (Lint, Test, Fuzz, Vulnerability scan, Container build + scan, and CodeQL
+once it runs), linear history, and no force pushes.
 
 ## CI/CD pipeline
 
@@ -63,8 +63,8 @@ flowchart TD
   PR --> F[Fuzz 60s each<br/>FuzzRedact, FuzzLuhnCards, FuzzDecodeOTLPJSON]
   PR --> B[Bench smoke<br/>every benchmark runs once]
   PR --> S[govulncheck]
-  PR --> CQ[CodeQL security-and-quality]
-  PR --> DR[Dependency review<br/>high-severity CVEs, licences]
+  PR --> CQ[CodeQL security-and-quality<br/>public repo only]
+  PR --> DR[Dependency review<br/>high-severity CVEs, licences<br/>public repo only]
   L --> DK[Container build<br/>validate bundled config, non-root check,<br/>compose config, Trivy HIGH/CRITICAL]
   T --> DK
   DK --> M{All green + review}
@@ -74,12 +74,15 @@ flowchart TD
   CQ --> M
   DR --> M
   M --> Merge[Squash merge to main]
-  Merge --> SC[OpenSSF Scorecard]
+  Merge --> SC[OpenSSF Scorecard<br/>public repo only]
 ```
 
 Workflows live in [`.github/workflows/`](../.github/workflows/). All actions are pinned to
 commit SHAs, permissions default to `contents: read`, and Dependabot keeps Go modules,
 actions and base images current.
+
+CodeQL and OpenSSF Scorecard run on pushes to the public repository. Dependency
+review runs on pull requests. The workflows skip these checks for private repositories.
 
 ## Testing strategy
 
@@ -131,7 +134,7 @@ Requirements from the project specification, mapped to implementation and verifi
 | R6 | OTLP/HTTP exporter to Causeway | `exporter/otlphttp.go` | `TestHTTPExportSuccessProtoAndJSON`, e2e |
 | R7 | Second backend over OTLP | `exporter/otlpgrpc.go`, fan-out | `TestClassifyGRPC`, smoke test (gRPC exporter → gateway B) |
 | R8 | Graceful shutdown drains in-flight batches | `app.Shutdown` | `TestGracefulShutdownDrains`, `TestShutdownDeadlineSpillsInFlight` |
-| R9 | Bounded queue; full → retryable rejection; never block forever or grow without bound | `pipeline/queue.go`, admission | `TestQueueBounds`, `TestHTTPQueueFullReturns429WithRetryAfter`, `TestBackendOutageBackpressureAndRecovery` |
+| R9 | Bounded queue; full → retryable rejection; never block forever or grow without bound; a slow exporter can be kept from stalling the others | `pipeline/queue.go`, admission, `exporter.Submit` | `TestQueueBounds`, `TestHTTPQueueFullReturns429WithRetryAfter`, `TestBackendOutageBackpressureAndRecovery`, `TestQueueFullPolicyIsolatesExporters` |
 | R10 | OTLP retry semantics (429/503, RESOURCE_EXHAUSTED/UNAVAILABLE, Retry-After, RetryInfo) | `exporter/retry.go`, `otlphttp.go`, `otlpgrpc.go`, `receiver/grpc.go` | `TestHTTPRetryOn503ThenSuccess`, `TestRetryAfterIsHonoured`, `TestHTTPNonRetryableIsNotRetried`, `TestClassifyGRPC`, `TestParseRetryAfter` |
 | R11 | Batcher: max spans, bytes, wait | `pipeline/batcher.go` | `TestBatcherMaxSpansAndShutdownFlush`, `TestBatcherMaxWait`, `TestBatcherMaxBytes` |
 | R12 | Retry with exponential backoff and jitter | `exporter/retry.go` | `TestBackoffGrowsAndCaps`, `TestRetryExhaustionDrops` |
@@ -141,8 +144,8 @@ Requirements from the project specification, mapped to implementation and verifi
 | R16 | Race detector in CI; benchmarks | `.github/workflows/ci.yml`, `bench_test.go` | CI |
 | R17 | Per-tenant rate limit with Retry-After | `pipeline/ratelimit.go` | `TestRateLimiter*`, `TestHTTPRateLimitReturns429` |
 | R18 | Redaction: key rules (hash/drop), emails, bearer/JWT, Luhn-checked cards, GenAI content | `pipeline/redact.go`, `creditcard.go` | `TestNoPIISurvivesRedaction`, `TestKeyRules`, `TestGenAIActions`, `TestFindCards`, `FuzzRedact` |
-| R19 | Tail sampler: errors, rolling p99, debug attribute, probability p | `pipeline/tailsampler.go`, `latency.go` | `TestErrorTracesAlwaysKept`, `TestLatencyPolicyKeepsSlowTraces`, `TestDebugAttributeKeepsTrace`, `TestProbabilisticRateAndDeterminism` |
-| R20 | Memory cap with eviction; decision cache for late spans | `tailsampler.go`, `decisioncache.go` | `TestMemoryCapEvictsOldest`, `TestTraceThatNeverEnds`, `TestDecisionWaitAndLateSpans` |
+| R19 | Tail sampler: errors, rolling p99, debug attribute, probability p; a late error or slow root overrides a drop; wait for a missing root | `pipeline/tailsampler.go`, `latency.go` | `TestErrorTracesAlwaysKept`, `TestLatencyPolicyKeepsSlowTraces`, `TestDebugAttributeKeepsTrace`, `TestProbabilisticRateAndDeterminism`, `TestLateErrorOverridesDrop`, `TestLateSlowRootOverridesDrop`, `TestRootlessTraceWaitsForRoot`, `TestRootlessTraceDecidedAtMaxWait` |
+| R20 | Memory cap with eviction; decision cache for late spans; caps hold when sharded | `tailsampler.go`, `decisioncache.go` | `TestMemoryCapEvictsOldest`, `TestTraceThatNeverEnds`, `TestDecisionWaitAndLateSpans`, `TestEvictedTraceLateErrorIsKept`, `TestRootlessWaitRespectsMemoryCaps`, `TestShardedSamplerCapsAndErrors`, `TestShardCountBounds`, `TestShardedSamplerConcurrentAdd` |
 | R21 | Causeway floor: ≥ N SERVER/CONSUMER spans per (service, minute), chosen uniformly | `pipeline/floor.go` | `TestFloorGuaranteesMinimumPerMinute`, `TestFloorSpreadsAcrossTheMinute`, `TestFloorKeepsAllWhenTrafficBelowFloor` |
 | R22 | Fuzz tests `FuzzRedact`, `FuzzDecodeOTLPJSON` | | CI fuzz job |
 | R23 | Config hot reload (sampling, redaction) | `config/reload.go`, `app.Reload` | `TestWatcherAppliesValidAndRejectsInvalid`, `TestRunAppliesReloadedTickInterval`, e2e `TestHotReloadSampling` |
@@ -150,5 +153,5 @@ Requirements from the project specification, mapped to implementation and verifi
 | R25 | Done-when: no test PII string survives redaction | | `TestNoPIISurvivesRedaction`, `FuzzRedact` |
 | R26 | Done-when: backend down → Retry-After or disk buffer, bounded memory, self-recovery | | `TestBackendOutageBackpressureAndRecovery`, `TestBackendOutageDiskQueue` |
 | R27 | Dockerfile, docker-compose | `Dockerfile`, `deploy/` | CI container job |
-| R28 | Throughput benchmark per core; sampling-vs-accuracy experiment | `bench/`, [SAMPLING.md](SAMPLING.md) | _pending_; see [BENCHMARKS.md](BENCHMARKS.md) |
+| R28 | Throughput benchmark per core; sampling-vs-accuracy experiment | `bench/`, [SAMPLING.md](SAMPLING.md) | _pending_ (sampler multi-core micro-benchmark done: `BenchmarkTailSamplerAddParallel`); see [BENCHMARKS.md](BENCHMARKS.md) |
 | R29 | Stretch: Helm chart on kind; floor policy as a Collector processor | | _not started_ |

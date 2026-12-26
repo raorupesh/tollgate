@@ -6,8 +6,10 @@ import (
 	"encoding/binary"
 	"math"
 	"math/rand/v2"
+	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
@@ -31,6 +33,9 @@ const (
 	ReasonNone          = "none"
 )
 
+// maxShards bounds the number of sampler shards.
+const maxShards = 256
+
 // TailSampler buffers spans per trace for DecisionWait, then keeps or drops
 // the whole trace. Policies, in order:
 //
@@ -40,19 +45,29 @@ const (
 //  4. deterministic trace-ID hash below probability  → keep ("probabilistic")
 //  5. Causeway floor policy needs the trace           → keep ("floor")
 //
-// Memory is hard-capped by MaxSpans and MaxTraces: when exceeded, the
-// oldest trace is decided early with whatever spans it has. Decisions are
-// cached so late spans follow their trace's decision.
+// A trace whose root span has not arrived when DecisionWait ends waits up
+// to MaxDecisionWait for it. Decisions are cached so late spans follow
+// their trace's decision, except that a late ERROR span, slow root or
+// debug span overrides a cached "drop" (spans dropped before that are
+// gone, so such a trace is partial).
+//
+// The sampler is split into shards by trace ID, each with its own lock,
+// buffer, decision cache and share of the memory caps, so pipeline workers
+// do not contend on one mutex. The latency windows and the floor policy are
+// shared across shards behind policyMu. Lock order: shard.mu, then policyMu.
 type TailSampler struct {
-	mu        sync.Mutex
-	cfg       config.SamplingConfig
-	traces    map[spans.TraceID]*traceEntry
-	order     *list.List // front = oldest first-seen
-	spanCount int
-	cache     *decisionCache
-	latency   *latencyTracker
-	floor     *floorPolicy
-	rnd       *rand.Rand
+	cfg    atomic.Pointer[config.SamplingConfig]
+	shards []*samplerShard
+
+	policyMu sync.Mutex
+	latency  *latencyTracker
+	floor    *floorPolicy
+	rnd      *rand.Rand
+
+	spanTotal  atomic.Int64
+	traceTotal atomic.Int64
+	awaitRoot  atomic.Int64
+
 	// reconfigured wakes Run after Update so a new tick_interval applies
 	// immediately rather than after one tick at the old interval.
 	reconfigured chan struct{}
@@ -62,39 +77,105 @@ type TailSampler struct {
 	now     func() time.Time
 }
 
+// samplerShard owns the traces whose ID hashes to it. Every field is
+// guarded by mu.
+type samplerShard struct {
+	mu        sync.Mutex
+	cfg       config.SamplingConfig // with this shard's share of the caps
+	traces    map[spans.TraceID]*traceEntry
+	pending   *list.List // waiting for decision_wait; front = oldest first-seen
+	rootless  *list.List // past decision_wait, waiting for the root; front = oldest
+	spanCount int
+	cache     *decisionCache
+}
+
 type traceEntry struct {
-	id    spans.TraceID
-	first time.Time
-	spans []spans.Span
-	elem  *list.Element
+	id       spans.TraceID
+	first    time.Time
+	spans    []spans.Span
+	hasRoot  bool
+	rootless bool // on the rootless list
+	elem     *list.Element
 }
 
 // NewTailSampler creates a sampler that forwards kept spans to sink.
 func NewTailSampler(cfg config.SamplingConfig, sink Sink, m *telemetry.Metrics) *TailSampler {
-	return &TailSampler{
-		cfg:     cfg,
-		traces:  map[spans.TraceID]*traceEntry{},
-		order:   list.New(),
-		cache:   newDecisionCache(cfg.DecisionCacheSize, cfg.DecisionCacheTTL),
-		latency: newLatencyTracker(cfg.Latency),
-		floor:   newFloorPolicy(cfg.Floor),
-		rnd:     rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())), //nolint:gosec // sampling, not security
-		sink:    sink,
-		metrics: m,
-		now:     time.Now,
-
+	s := &TailSampler{
+		latency:      newLatencyTracker(cfg.Latency),
+		floor:        newFloorPolicy(cfg.Floor),
+		rnd:          rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())), //nolint:gosec // sampling, not security
 		reconfigured: make(chan struct{}, 1),
+		sink:         sink,
+		metrics:      m,
+		now:          time.Now,
 	}
+	s.cfg.Store(&cfg)
+	n := shardCount(cfg)
+	s.shards = make([]*samplerShard, n)
+	for i := range s.shards {
+		sc := shardConfig(cfg, n)
+		s.shards[i] = &samplerShard{
+			cfg:      sc,
+			traces:   map[spans.TraceID]*traceEntry{},
+			pending:  list.New(),
+			rootless: list.New(),
+			cache:    newDecisionCache(sc.DecisionCacheSize, sc.DecisionCacheTTL),
+		}
+	}
+	return s
 }
 
-// Update applies a new sampling config (hot reload).
+// shardCount resolves cfg.Shards (0 = GOMAXPROCS), never giving a shard
+// less than one trace and one span of capacity.
+func shardCount(cfg config.SamplingConfig) int {
+	n := cfg.Shards
+	if n <= 0 {
+		n = runtime.GOMAXPROCS(0)
+	}
+	n = min(n, maxShards, max(cfg.MaxTraces, 1), max(cfg.MaxSpans, 1))
+	return max(n, 1)
+}
+
+// shardConfig divides the memory caps and the decision cache across n
+// shards (rounding up, so the totals are at most the configured caps plus
+// n-1).
+func shardConfig(cfg config.SamplingConfig, n int) config.SamplingConfig {
+	div := func(v int) int { return (max(v, 1)-1)/n + 1 }
+	cfg.MaxTraces = div(cfg.MaxTraces)
+	cfg.MaxSpans = div(cfg.MaxSpans)
+	cfg.DecisionCacheSize = div(cfg.DecisionCacheSize)
+	return cfg
+}
+
+// shardFor maps a trace ID to its shard. The mix differs from
+// KeepByProbability's, so shard choice and keep decisions are independent.
+func (s *TailSampler) shardFor(id spans.TraceID) *samplerShard {
+	if len(s.shards) == 1 {
+		return s.shards[0]
+	}
+	h := splitmix64(binary.BigEndian.Uint64(id[8:]) ^ 0x6a09e667f3bcc909)
+	return s.shards[h%uint64(len(s.shards))]
+}
+
+// Shards returns the number of shards.
+func (s *TailSampler) Shards() int { return len(s.shards) }
+
+// Update applies a new sampling config (hot reload). The shard count is
+// fixed at construction; a changed sampling.shards needs a restart.
 func (s *TailSampler) Update(cfg config.SamplingConfig) {
-	s.mu.Lock()
-	s.cfg = cfg
-	s.cache.resize(cfg.DecisionCacheSize, cfg.DecisionCacheTTL)
+	s.cfg.Store(&cfg)
+	n := len(s.shards)
+	for _, sh := range s.shards {
+		sc := shardConfig(cfg, n)
+		sh.mu.Lock()
+		sh.cfg = sc
+		sh.cache.resize(sc.DecisionCacheSize, sc.DecisionCacheTTL)
+		sh.mu.Unlock()
+	}
+	s.policyMu.Lock()
 	s.latency.update(cfg.Latency)
 	s.floor.update(cfg.Floor)
-	s.mu.Unlock()
+	s.policyMu.Unlock()
 	select {
 	case s.reconfigured <- struct{}{}:
 	default: // a wake-up is already pending
@@ -103,29 +184,63 @@ func (s *TailSampler) Update(cfg config.SamplingConfig) {
 
 // tickInterval returns the configured tick interval (1s if unset).
 func (s *TailSampler) tickInterval() time.Duration {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cfg.TickInterval <= 0 {
-		return time.Second
+	if d := s.cfg.Load().TickInterval; d > 0 {
+		return d
 	}
-	return s.cfg.TickInterval
+	return time.Second
 }
 
 // Add buffers spans. Spans of already-decided traces, and spans of traces
 // decided early because of the memory cap, are forwarded immediately.
 func (s *TailSampler) Add(ctx context.Context, in []spans.Span) error {
-	s.mu.Lock()
-	if !s.cfg.Enabled {
-		s.mu.Unlock()
+	if !s.cfg.Load().Enabled {
 		s.metrics.SamplerSpans.WithLabelValues("keep").Add(float64(len(in)))
 		return s.sink(ctx, in)
 	}
-	now := s.now()
 	var out []spans.Span
+	if len(s.shards) == 1 {
+		out = s.shards[0].add(s, in)
+	} else {
+		parts := make(map[*samplerShard][]spans.Span, min(len(in), len(s.shards)))
+		for _, sp := range in {
+			sh := s.shardFor(sp.TraceID())
+			parts[sh] = append(parts[sh], sp)
+		}
+		for sh, part := range parts {
+			out = append(out, sh.add(s, part)...)
+		}
+	}
+	s.updateGauges()
+	if len(out) == 0 {
+		return nil
+	}
+	return s.sink(ctx, out)
+}
+
+func (sh *samplerShard) add(s *TailSampler, in []spans.Span) []spans.Span {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	now := s.now()
+	cfg := &sh.cfg
+
+	// A late ERROR span, slow root or debug span overrides a cached
+	// "drop", for every span of that trace in this call and later.
+	for _, sp := range in {
+		id := sp.TraceID()
+		if keep, ok := sh.cache.get(id, now); ok && !keep {
+			if reason := s.lateKeepReason(sp, cfg); reason != "" {
+				sh.cache.put(id, true, now)
+				s.metrics.SamplerOverrides.WithLabelValues(reason).Inc()
+			}
+		}
+	}
+
+	var out []spans.Span
+	var rootArrived []*traceEntry
 	lateKeep, lateDrop := 0, 0
 	for _, sp := range in {
 		id := sp.TraceID()
-		if keep, ok := s.cache.get(id, now); ok {
+		if keep, ok := sh.cache.get(id, now); ok {
 			if keep {
 				out = append(out, sp)
 				lateKeep++
@@ -134,21 +249,34 @@ func (s *TailSampler) Add(ctx context.Context, in []spans.Span) error {
 			}
 			continue
 		}
-		e, ok := s.traces[id]
+		e, ok := sh.traces[id]
 		if !ok {
 			e = &traceEntry{id: id, first: now}
-			e.elem = s.order.PushBack(e)
-			s.traces[id] = e
+			e.elem = sh.pending.PushBack(e)
+			sh.traces[id] = e
+			s.traceTotal.Add(1)
 		}
 		e.spans = append(e.spans, sp)
-		s.spanCount++
+		sh.spanCount++
+		s.spanTotal.Add(1)
+		if len(sp.Span.GetParentSpanId()) == 0 && !e.hasRoot {
+			e.hasRoot = true
+			if e.rootless {
+				rootArrived = append(rootArrived, e)
+			}
+		}
 	}
-	for (s.spanCount > s.cfg.MaxSpans || len(s.traces) > s.cfg.MaxTraces) && s.order.Len() > 0 {
+	// A trace that was only waiting for its root is decided as soon as the
+	// root arrives.
+	for _, e := range rootArrived {
+		if sh.traces[e.id] == e {
+			out = append(out, sh.decide(s, e, now)...)
+		}
+	}
+	for (sh.spanCount > cfg.MaxSpans || len(sh.traces) > cfg.MaxTraces) && len(sh.traces) > 0 {
 		s.metrics.SamplerEvictions.Inc()
-		out = append(out, s.decide(s.order.Front().Value.(*traceEntry), now)...)
+		out = append(out, sh.decide(s, sh.oldest(), now)...)
 	}
-	s.updateGauges()
-	s.mu.Unlock()
 
 	if lateKeep > 0 {
 		s.metrics.SamplerLateSpans.WithLabelValues("keep").Add(float64(lateKeep))
@@ -158,10 +286,45 @@ func (s *TailSampler) Add(ctx context.Context, in []spans.Span) error {
 		s.metrics.SamplerLateSpans.WithLabelValues("drop").Add(float64(lateDrop))
 		s.metrics.SamplerSpans.WithLabelValues("drop").Add(float64(lateDrop))
 	}
-	if len(out) == 0 {
-		return nil
+	return out
+}
+
+// oldest returns the trace first seen earliest. Every rootless trace was
+// first seen before every pending one. Caller holds sh.mu.
+func (sh *samplerShard) oldest() *traceEntry {
+	if el := sh.rootless.Front(); el != nil {
+		return el.Value.(*traceEntry)
 	}
-	return s.sink(ctx, out)
+	return sh.pending.Front().Value.(*traceEntry)
+}
+
+// lateKeepReason reports why a span arriving after its trace was dropped
+// should still keep the trace, or "" if it should not. Caller holds the
+// span's shard lock.
+func (s *TailSampler) lateKeepReason(sp spans.Span, cfg *config.SamplingConfig) string {
+	if cfg.KeepErrors && sp.Span.GetStatus().GetCode() == tracepb.Status_STATUS_CODE_ERROR {
+		return ReasonError
+	}
+	if cfg.Latency.Enabled && len(sp.Span.GetParentSpanId()) == 0 {
+		d := spanDuration(sp.Span)
+		if cfg.Latency.Threshold > 0 && d > cfg.Latency.Threshold {
+			return ReasonLatency
+		}
+		service := spans.UnknownService
+		if sp.Resource != nil {
+			service = sp.Resource.Service
+		}
+		s.policyMu.Lock()
+		thr, ok := s.latency.threshold(service)
+		s.policyMu.Unlock()
+		if ok && d > thr {
+			return ReasonLatency
+		}
+	}
+	if len(cfg.DebugAttributes) > 0 && hasDebugAttr([]spans.Span{sp}, cfg.DebugAttributes) {
+		return ReasonDebug
+	}
+	return ""
 }
 
 // Run decides due traces every TickInterval until stop is closed. Kept
@@ -190,35 +353,61 @@ func (s *TailSampler) Run(ctx context.Context, stop <-chan struct{}) {
 	}
 }
 
-// Tick decides every trace whose decision wait has elapsed and returns the
-// kept spans.
+// Tick decides every trace whose wait has elapsed and returns the kept
+// spans.
 func (s *TailSampler) Tick() []spans.Span {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-	var out []spans.Span
-	for el := s.order.Front(); el != nil; el = s.order.Front() {
-		e := el.Value.(*traceEntry)
-		if now.Sub(e.first) < s.cfg.DecisionWait {
-			break // order is by first-seen, so the rest are newer
-		}
-		out = append(out, s.decide(e, now)...)
+	var out []spans.Span //nolint:prealloc // usually a few spans per tick; sizing for the whole buffer would waste memory every tick
+	for _, sh := range s.shards {
+		out = append(out, sh.tick(s)...)
 	}
 	s.updateGauges()
+	return out
+}
+
+func (sh *samplerShard) tick(s *TailSampler) []spans.Span {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	now := s.now()
+	cfg := &sh.cfg
+	var out []spans.Span
+	for el := sh.pending.Front(); el != nil; el = sh.pending.Front() {
+		e := el.Value.(*traceEntry)
+		if now.Sub(e.first) < cfg.DecisionWait {
+			break // ordered by first-seen, so the rest are newer
+		}
+		if !e.hasRoot && cfg.MaxDecisionWait > cfg.DecisionWait {
+			// Wait longer for the root: it often carries the error or
+			// the latency that decides the trace.
+			sh.pending.Remove(el)
+			e.elem, e.rootless = sh.rootless.PushBack(e), true
+			s.awaitRoot.Add(1)
+			continue
+		}
+		out = append(out, sh.decide(s, e, now)...)
+	}
+	for el := sh.rootless.Front(); el != nil; el = sh.rootless.Front() {
+		e := el.Value.(*traceEntry)
+		if now.Sub(e.first) < cfg.MaxDecisionWait {
+			break
+		}
+		out = append(out, sh.decide(s, e, now)...)
+	}
 	return out
 }
 
 // Flush decides every buffered trace now (used at shutdown) and forwards
 // kept spans to the sink.
 func (s *TailSampler) Flush(ctx context.Context) error {
-	s.mu.Lock()
-	now := s.now()
-	var out []spans.Span
-	for el := s.order.Front(); el != nil; el = s.order.Front() {
-		out = append(out, s.decide(el.Value.(*traceEntry), now)...)
+	out := make([]spans.Span, 0, max(s.spanTotal.Load(), 0)) // capacity hint; kept spans are a subset
+	for _, sh := range s.shards {
+		sh.mu.Lock()
+		now := s.now()
+		for len(sh.traces) > 0 {
+			out = append(out, sh.decide(s, sh.oldest(), now)...)
+		}
+		sh.mu.Unlock()
 	}
 	s.updateGauges()
-	s.mu.Unlock()
 	if len(out) == 0 {
 		return nil
 	}
@@ -227,21 +416,33 @@ func (s *TailSampler) Flush(ctx context.Context) error {
 
 // Buffered returns (traces, spans) currently held.
 func (s *TailSampler) Buffered() (int, int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.traces), s.spanCount
+	traces, n := 0, 0
+	for _, sh := range s.shards {
+		sh.mu.Lock()
+		traces += len(sh.traces)
+		n += sh.spanCount
+		sh.mu.Unlock()
+	}
+	return traces, n
 }
 
 // decide removes e, records the decision and returns its spans if kept.
-// Caller holds s.mu.
-func (s *TailSampler) decide(e *traceEntry, now time.Time) []spans.Span {
-	s.order.Remove(e.elem)
-	delete(s.traces, e.id)
-	s.spanCount -= len(e.spans)
+// Caller holds sh.mu.
+func (sh *samplerShard) decide(s *TailSampler, e *traceEntry, now time.Time) []spans.Span {
+	if e.rootless {
+		sh.rootless.Remove(e.elem)
+		s.awaitRoot.Add(-1)
+	} else {
+		sh.pending.Remove(e.elem)
+	}
+	delete(sh.traces, e.id)
+	sh.spanCount -= len(e.spans)
+	s.spanTotal.Add(-int64(len(e.spans)))
+	s.traceTotal.Add(-1)
 
-	reason := s.evaluate(e, now)
+	reason := s.evaluate(e, &sh.cfg, now)
 	keep := reason != ReasonNone
-	s.cache.put(e.id, keep, now)
+	sh.cache.put(e.id, keep, now)
 
 	decision := "drop"
 	if keep {
@@ -258,8 +459,9 @@ func (s *TailSampler) decide(e *traceEntry, now time.Time) []spans.Span {
 	return e.spans
 }
 
-func (s *TailSampler) evaluate(e *traceEntry, now time.Time) string {
-	cfg := &s.cfg
+// evaluate applies the policies to a whole trace. Caller holds the trace's
+// shard lock; the shared latency and floor state are locked here.
+func (s *TailSampler) evaluate(e *traceEntry, cfg *config.SamplingConfig, now time.Time) string {
 	root, isRoot := findRoot(e.spans)
 	service := spans.UnknownService
 	if root.Resource != nil {
@@ -271,6 +473,10 @@ func (s *TailSampler) evaluate(e *traceEntry, now time.Time) string {
 	if cfg.KeepErrors && hasError(e.spans) {
 		reason = ReasonError
 	}
+	debug := reason == ReasonNone && len(cfg.DebugAttributes) > 0 && hasDebugAttr(e.spans, cfg.DebugAttributes)
+
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
 	if cfg.Latency.Enabled && root.Span != nil {
 		slow := cfg.Latency.Threshold > 0 && dur > cfg.Latency.Threshold
 		if isRoot {
@@ -283,7 +489,7 @@ func (s *TailSampler) evaluate(e *traceEntry, now time.Time) string {
 			reason = ReasonLatency
 		}
 	}
-	if reason == ReasonNone && len(cfg.DebugAttributes) > 0 && hasDebugAttr(e.spans, cfg.DebugAttributes) {
+	if reason == ReasonNone && debug {
 		reason = ReasonDebug
 	}
 	if reason == ReasonNone {
@@ -304,14 +510,15 @@ func (s *TailSampler) evaluate(e *traceEntry, now time.Time) string {
 }
 
 func (s *TailSampler) updateGauges() {
-	s.metrics.SamplerBuffered.Set(float64(s.spanCount))
-	s.metrics.SamplerTraceCount.Set(float64(len(s.traces)))
+	s.metrics.SamplerBuffered.Set(float64(s.spanTotal.Load()))
+	s.metrics.SamplerTraceCount.Set(float64(s.traceTotal.Load()))
+	s.metrics.SamplerAwaitRoot.Set(float64(s.awaitRoot.Load()))
 }
 
 // KeepByProbability makes a deterministic decision from the trace ID, so
-// that every gateway replica (and every late span) agrees on the outcome.
-// The ID is mixed with SplitMix64 because not all SDKs generate fully
-// random trace IDs.
+// that every gateway replica (and every late span) agrees on the outcome
+// of the probability check. The ID is mixed with SplitMix64 because not
+// all SDKs generate fully random trace IDs.
 func KeepByProbability(id spans.TraceID, p float64) bool {
 	if p <= 0 {
 		return false

@@ -153,6 +153,12 @@ flowchart RL
   Q -- utilisation > watermark --> RZ[/readyz → 503<br/>load balancer shifts traffic/]
 ```
 
+An exporter with `queue_full_policy: drop` also cuts the chain: when its queue is full,
+`Submit` returns at once and the batch goes to its disk queue, or is dropped and counted
+(`exporter_spans_failed_total{reason="queue_full"}`). That keeps one slow backend from
+holding up the others, at the cost of that backend's data
+([ADR 0010](adr/0010-exporter-queue-full-policy.md)).
+
 With a **disk queue** the chain is cut at the exporter instead. A failed batch is written to
 disk, and while the backend is marked unhealthy new batches go straight to disk. Clients keep
 getting 200 until the disk queue reaches `max_bytes`; after that batches are dropped and
@@ -173,16 +179,28 @@ Retry semantics follow the [OTLP specification](https://opentelemetry.io/docs/sp
 stateDiagram-v2
   [*] --> Buffered: first span of a trace
   Buffered --> Buffered: more spans (same trace ID)
-  Buffered --> Deciding: decision_wait elapsed (tick)
+  Buffered --> Deciding: decision_wait elapsed, root seen
+  Buffered --> AwaitingRoot: decision_wait elapsed, no root yet
+  AwaitingRoot --> Deciding: root arrives
+  AwaitingRoot --> Deciding: max_decision_wait elapsed
   Buffered --> Deciding: memory cap hit (oldest trace, early)
+  AwaitingRoot --> Deciding: memory cap hit (evicted first)
   Buffered --> Deciding: shutdown flush
   Deciding --> Kept: error, latency, debug, probabilistic or floor
   Deciding --> Dropped: no policy matched
-  Kept --> Cached: remember "keep" for decision_cache_ttl
-  Dropped --> Cached: remember "drop"
-  Cached --> Cached: late span follows the cached decision
-  Cached --> [*]: TTL or size eviction
+  Kept --> CachedKeep: remember "keep" for decision_cache_ttl
+  Dropped --> CachedDrop: remember "drop"
+  CachedKeep --> CachedKeep: late span kept
+  CachedDrop --> CachedDrop: late span dropped
+  CachedDrop --> CachedKeep: late ERROR span, slow root or debug span (override)
+  CachedKeep --> [*]: TTL or size eviction
+  CachedDrop --> [*]: TTL or size eviction
 ```
+
+A trace whose root has not arrived when `decision_wait` ends waits for it, up to
+`max_decision_wait`. A late span that would have kept a dropped trace overrides the cached
+drop; spans dropped before it are not recovered
+([ADR 0008](adr/0008-late-override-and-root-wait.md)).
 
 Policies are evaluated in this order. The first match gives the metric `reason`, but the
 floor always sees every trace so its counts stay correct.
@@ -194,7 +212,9 @@ floor always sees every trace so its counts stay correct.
 3. **Debug:** a span or resource carries a configured attribute (and value).
 4. **Probabilistic:** a deterministic hash of the trace ID falls below `p` (per-service
    overrides allowed). Because it is deterministic, every replica, and every late span,
-   reaches the same decision.
+   reaches the same probabilistic decision. The other policies depend on which spans a
+   replica holds, so several replicas need trace-ID routing in front
+   ([ADR 0007](adr/0007-replicas-need-trace-id-routing.md)).
 5. **Floor:** the [Causeway floor policy](SAMPLING.md#the-causeway-floor-policy) needs the
    trace.
 
@@ -202,7 +222,12 @@ floor always sees every trace so its counts stay correct.
 
 ```mermaid
 flowchart TD
-  S[Submit batch] --> Q{exporter queue}
+  S[Submit batch] --> R{queue has room?}
+  R -- yes --> Q[exporter queue]
+  R -- "no, queue_full_policy: block" --> WQ[wait for room] --> Q
+  R -- "no, queue_full_policy: drop" --> DQ{disk queue?}
+  DQ -- yes --> SP
+  DQ -- no --> D3[failed_total reason=queue_full]
   Q --> W[worker]
   W --> H{backend healthy?}
   H -- no, disk queue on --> SP[spill to disk]
@@ -236,8 +261,13 @@ Data reaches the disk queue only **after** redaction.
 | Disk replayer | 1 per exporter with a disk queue | `stop` channel |
 | Config watcher | 1 | context cancel |
 
-Shared state is protected by one mutex per component (sampler, rate limiter, disk queue) or
-by atomics (redaction rules use `atomic.Pointer`, health flags and queue span counts use
+The tail sampler is split into `sampling.shards` shards by trace ID (default one per CPU).
+Each shard has its own mutex, buffer and decision cache, so pipeline workers handling
+different traces do not contend. The latency windows and the floor policy are shared and
+guarded by one `policyMu`, taken only while a trace is evaluated; the lock order is shard,
+then `policyMu` ([ADR 0009](adr/0009-sharded-tail-sampler.md)). Other shared state is
+protected by one mutex per component (rate limiter, disk queue) or by atomics (redaction
+rules and the sampling config use `atomic.Pointer`; health flags and queue span counts use
 atomics). The end-to-end tests run under `goleak`, and CI runs every test with `-race`.
 
 ## Memory bounds
@@ -246,13 +276,13 @@ atomics). The end-to-end tests run under `goleak`, and CI runs every test with `
 |---|---|---|
 | Request body | `receivers.max_request_bytes`, after decompression | 413 / `RESOURCE_EXHAUSTED` (not retryable) |
 | Ingest queue | `pipeline.queue_size` requests **and** `pipeline.queue_max_spans` spans | retryable 429 / `RESOURCE_EXHAUSTED` |
-| Sampler buffer | `sampling.max_traces` **and** `sampling.max_spans` | oldest trace decided early (`sampler_evictions_total`) |
-| Decision cache | `sampling.decision_cache_size` | FIFO eviction |
+| Sampler buffer | `sampling.max_traces` **and** `sampling.max_spans`, split evenly across shards; a trace stays at most `max_decision_wait` | oldest trace in the shard decided early (`sampler_evictions_total`) |
+| Decision cache | `sampling.decision_cache_size`, split evenly across shards | FIFO eviction |
 | Latency windows | `latency.max_services` × `window_size` | LRU eviction of services |
 | Floor buckets | `floor.max_services` × 3 minutes | new services are not tracked |
 | Rate-limit buckets | `rate_limit.max_keys` | LRU eviction |
 | Batcher | `batch.max_spans` / `batch.max_bytes` | flush |
-| Exporter queue | `exporters[].queue_size` batches | `Submit` blocks (backpressure) |
+| Exporter queue | `exporters[].queue_size` batches | `block`: `Submit` waits (backpressure); `drop`: spill to disk or drop |
 | Disk queue | `exporters[].disk_queue.max_bytes` | batch dropped (`diskqueue_dropped_total{reason="full"}`) |
 | Metric labels | tenant labels come from configured tenants only; nothing comes from span data | n/a |
 

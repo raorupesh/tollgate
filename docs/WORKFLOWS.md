@@ -173,8 +173,40 @@ Every action increments `tollgate_redactions_total{rule,action}`.
 
 ## Tail-sampling decision
 
-When a trace's `decision_wait` has elapsed (or the buffer is full, or at shutdown), the
-sampler evaluates the whole trace once. The first policy that matches gives the reason; the
+Each span goes to one shard, chosen by a hash of its trace ID, so every span of a trace meets
+the same buffer and decision cache. On arrival:
+
+```mermaid
+flowchart TD
+  A[span arrives at its shard] --> C{trace in the<br/>decision cache?}
+  C -- "cached keep" --> K[forward to the batcher]
+  C -- "cached drop" --> O{ERROR span, slow root<br/>or debug span?}
+  O -- yes --> OV["cache becomes keep<br/>sampler_decision_overrides_total{reason} + 1"] --> K
+  O -- no --> D[drop the span]
+  C -- no --> B[append to the trace's buffer]
+  B --> R{this is the root of a trace<br/>that was waiting for its root?}
+  R -- yes --> DUE[trace is due now]
+  R -- no --> CAP
+  DUE --> CAP{shard over its share of<br/>max_traces or max_spans?}
+  CAP -- yes --> EV[decide the shard's oldest trace early;<br/>traces waiting for a root go first] --> CAP
+  CAP -- no --> WAIT[wait for the next tick]
+```
+
+On every tick (`tick_interval`), each shard checks its oldest traces:
+
+```mermaid
+flowchart TD
+  TK[tick] --> W1{first span at least<br/>decision_wait ago?}
+  W1 -- no --> STAY[keep buffering]
+  W1 -- yes --> HR{root seen, or<br/>max_decision_wait = decision_wait?}
+  HR -- yes --> DUE[trace is due]
+  HR -- no --> AW[move to the awaiting-root list<br/>sampler_awaiting_root_traces + 1]
+  AW --> W2{first span at least<br/>max_decision_wait ago?}
+  W2 -- no --> STAY2[wait for the root or the next tick]
+  W2 -- yes --> DUE
+```
+
+When a trace is due (or evicted, or at shutdown), the sampler evaluates the whole trace once. The first policy that matches gives the reason; the
 floor policy always sees the trace so its counts stay correct.
 
 ```mermaid
@@ -205,9 +237,11 @@ flowchart TD
   X --> C
 ```
 
-Late spans of a decided trace look up the decision cache and follow it immediately. The
-root span is the span without a parent; if it has not arrived, the longest span stands in for
-the latency check, but its duration is not recorded in the window.
+Late spans of a decided trace look up the decision cache and follow it immediately, except
+that a late span which would keep the trace overrides a cached drop (first diagram). Spans
+dropped before the override are not recovered. The root span is the span without a parent;
+if it has not arrived by the time the trace is decided, the longest span stands in for the
+latency check, but its duration is not recorded in the window.
 
 ## Floor policy
 
@@ -249,7 +283,7 @@ stateDiagram-v2
   Filling --> Flushing: span count reaches max_spans
   Filling --> Flushing: next span would pass max_bytes
   Filling --> Flushing: max_wait timer fires
-  Flushing --> Empty: regroup into ResourceSpans/ScopeSpans,<br/>submit to every exporter (blocks while their queues are full)
+  Flushing --> Empty: regroup into ResourceSpans/ScopeSpans,<br/>submit to every exporter (waits while a block-policy queue is full)
   Filling --> Closed: shutdown (final flush)
   Empty --> Closed: shutdown
   Closed --> [*]
@@ -262,7 +296,11 @@ on disk, or counted as failed with a reason.
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Queued: batch submitted
+  [*] --> Queued: batch submitted, queue has room
+  [*] --> WaitingForRoom: queue full, queue_full_policy block
+  WaitingForRoom --> Queued: room frees up
+  [*] --> Spilled: queue full, policy drop, disk queue on
+  [*] --> Failed: queue full, policy drop, no disk queue<br/>(reason queue_full)
   Queued --> Spilled: disk queue on and backend unhealthy
   Queued --> Sending
   Sending --> Exported: 2xx or OK, backend marked healthy
@@ -344,8 +382,9 @@ sequenceDiagram
   end
 ```
 
-Live sections: `rate_limit`, `redaction`, `sampling`. Everything else (listeners, auth,
-pipeline, batch, exporters, log, `shutdown_timeout`) is logged as "requires a restart".
+Live sections: `rate_limit`, `redaction`, `sampling` (except `sampling.shards`). Everything
+else (listeners, auth, pipeline, batch, exporters, log, `shutdown_timeout`, `sampling.shards`)
+is logged as "requires a restart".
 
 ## Change and release
 
@@ -364,7 +403,7 @@ sequenceDiagram
   Dev->>GH: issue with acceptance criteria
   Dev->>Dev: branch feat/… or fix/…, code + tests,<br/>make lint test
   Dev->>GH: pull request (template checklist)
-  GH->>CI: lint, race tests, fuzz, bench, govulncheck,<br/>container build + Trivy, CodeQL, dependency review
+  GH->>CI: lint, race tests, fuzz, bench, govulncheck,<br/>container build + Trivy,<br/>CodeQL and dependency review once the repo is public
   CI-->>GH: status checks
   GH->>Rev: review request (CODEOWNERS)
   Rev-->>GH: approve or request changes

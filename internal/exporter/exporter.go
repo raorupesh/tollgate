@@ -128,13 +128,26 @@ func (e *Exporter) Start(ctx context.Context) {
 	}
 }
 
-// Submit enqueues a batch, blocking while the queue is full.
+// Submit enqueues a batch. With queue_full_policy "block" (the default) it
+// waits while the queue is full, which is how backpressure reaches the
+// receivers. With "drop" it skips waiting for queue space. A full queue
+// triggers a synchronous disk spill if configured, otherwise a counted
+// drop (reason "queue_full").
 func (e *Exporter) Submit(ctx context.Context, req *coltracepb.ExportTraceServiceRequest, n int) {
 	it := item{req: req, spans: n}
 	e.closeMu.RLock()
 	defer e.closeMu.RUnlock()
 	if e.closed {
 		e.fail(it, "shutdown")
+		return
+	}
+	if e.cfg.QueueFullPolicy == "drop" {
+		select {
+		case e.queue <- it:
+			e.metrics.ExportQueueLen.WithLabelValues(e.name).Set(float64(len(e.queue)))
+		default:
+			e.fail(it, "queue_full")
+		}
 		return
 	}
 	select {
@@ -350,7 +363,9 @@ func (e *Exporter) dropFromDisk(name, reason string, err error) {
 }
 
 // Fanout returns a batcher export func that submits each batch to every
-// exporter. The request is shared read-only between exporters.
+// exporter, in order. The request is shared read-only between exporters.
+// An exporter with queue_full_policy "block" can therefore delay the ones
+// after it while its backend is down; "drop" prevents that.
 func Fanout(exps []*Exporter) func(ctx context.Context, req *coltracepb.ExportTraceServiceRequest, n int) {
 	return func(ctx context.Context, req *coltracepb.ExportTraceServiceRequest, n int) {
 		for _, e := range exps {

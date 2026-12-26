@@ -42,6 +42,8 @@ type Metrics struct {
 	SamplerBuffered   prometheus.Gauge
 	SamplerTraceCount prometheus.Gauge
 	SamplerEvictions  prometheus.Counter
+	SamplerOverrides  *prometheus.CounterVec // reason
+	SamplerAwaitRoot  prometheus.Gauge
 	FloorKeptTraces   prometheus.Counter
 
 	// Batcher.
@@ -97,6 +99,8 @@ func NewMetrics() *Metrics {
 		SamplerBuffered:   f.gauge("sampler_buffered_spans", "Spans buffered awaiting a decision."),
 		SamplerTraceCount: f.gauge("sampler_buffered_traces", "Traces buffered awaiting a decision."),
 		SamplerEvictions:  f.counter("sampler_evictions_total", "Traces decided early because the buffer hit its memory cap."),
+		SamplerOverrides:  f.counterVec("sampler_decision_overrides_total", "Cached drop decisions overridden by a late error, slow root or debug span.", "reason"),
+		SamplerAwaitRoot:  f.gauge("sampler_awaiting_root_traces", "Traces past decision_wait still waiting (up to max_decision_wait) for their root span."),
 		FloorKeptTraces:   f.counter("sampler_floor_kept_traces_total", "Traces kept only because of the Causeway floor policy."),
 
 		BatchesFlushed: f.counterVec("batches_flushed_total", "Batches flushed by trigger.", "trigger"),

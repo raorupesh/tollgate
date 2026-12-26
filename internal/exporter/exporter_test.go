@@ -444,3 +444,67 @@ func TestTruncateForLogKeepsValidUTF8(t *testing.T) {
 		t.Errorf("not truncated as expected: len %d", len(got))
 	}
 }
+
+// With queue_full_policy "drop", a dead backend cannot slow the others;
+// with "block" (the default) it applies backpressure instead.
+func TestQueueFullPolicyIsolatesExporters(t *testing.T) {
+	run := func(t *testing.T, policy string) (healthy int, dropped float64) {
+		dead, ok := newBackend(t), newBackend(t)
+		dead.set(http.StatusServiceUnavailable, "")
+		cd := exporterConfig(dead.srv.URL + "/v1/traces")
+		cd.Name, cd.QueueSize, cd.QueueFullPolicy = "dead", 1, policy
+		cd.Retry.MaxElapsedTime = time.Minute
+		co := exporterConfig(ok.srv.URL + "/v1/traces")
+		co.Name = "healthy"
+		m := telemetry.NewMetrics()
+		ed, err := New(cd, "t", m, logger())
+		if err != nil {
+			t.Fatal(err)
+		}
+		eo, err := New(co, "t", m, logger())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		ed.Start(ctx)
+		eo.Start(ctx)
+		fan := Fanout([]*Exporter{ed, eo})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for range 10 {
+				fan(ctx, sampleReq(1), 1)
+			}
+		}()
+		if policy == "drop" {
+			eventually(t, "healthy backend to receive every batch", func() bool { return ok.spans() == 10 })
+		} else {
+			time.Sleep(500 * time.Millisecond)
+		}
+		healthy = ok.spans()
+		dropped = testutil.ToFloat64(m.ExportFailed.WithLabelValues("dead", "queue_full"))
+		cancel()
+		<-done
+		_ = ed.Shutdown()
+		_ = eo.Shutdown()
+		return healthy, dropped
+	}
+	t.Run("drop", func(t *testing.T) {
+		healthy, dropped := run(t, "drop")
+		if healthy != 10 {
+			t.Errorf("healthy backend received %d/10 batches", healthy)
+		}
+		if dropped < 1 {
+			t.Error("batches the dead exporter could not queue must be counted as queue_full")
+		}
+	})
+	t.Run("block", func(t *testing.T) {
+		healthy, dropped := run(t, "block")
+		if healthy >= 10 {
+			t.Error("with block, a dead backend is expected to apply backpressure")
+		}
+		if dropped != 0 {
+			t.Errorf("block must never drop, dropped %v", dropped)
+		}
+	})
+}

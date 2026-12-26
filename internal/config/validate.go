@@ -240,6 +240,12 @@ func (s SamplingConfig) validate() []error {
 	if s.TickInterval <= 0 || s.TickInterval > s.DecisionWait {
 		add("sampling.tick_interval must be > 0 and <= decision_wait")
 	}
+	if s.MaxDecisionWait < s.DecisionWait {
+		add("sampling.max_decision_wait must be >= decision_wait")
+	}
+	if s.Shards < 0 || s.Shards > 256 {
+		add("sampling.shards must be between 0 (auto) and 256")
+	}
 	if s.MaxTraces < 1 || s.MaxSpans < 1 {
 		add("sampling.max_traces and sampling.max_spans must be >= 1")
 	}
@@ -357,6 +363,9 @@ func (e ExporterConfig) validate(p string) []error {
 	}
 	if e.QueueSize < 1 {
 		add(".queue_size must be >= 1")
+	}
+	if e.QueueFullPolicy != "block" && e.QueueFullPolicy != "drop" {
+		add(".queue_full_policy must be block or drop")
 	}
 	r := e.Retry
 	if r.Enabled != nil && *r.Enabled {

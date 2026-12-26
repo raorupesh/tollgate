@@ -52,7 +52,7 @@ flowchart LR
 | **D**oS: huge or compressed bodies (zip bomb) | Compressed limit (`MaxBytesReader`) **and** decompressed limit (`LimitReader`). gRPC enforces `MaxRecvMsgSize` on the decompressed message. | `receiver/http.go`, `receiver/grpc.go` | `TestHTTPRejections/zip bomb`, `TestGRPCMessageTooLarge` |
 | **D**oS: slowloris / connection exhaustion | `ReadHeaderTimeout`, `ReadTimeout`, `WriteTimeout`, `IdleTimeout`, `MaxHeaderBytes`; gRPC keepalive enforcement, `MaxConcurrentStreams`, connection timeout | `receiver/*.go` | config validation rejects zero timeouts |
 | **D**oS: request flood | Per-tenant or per-service token buckets; bounded queue with retryable 429 and Retry-After; readiness drops above the watermark | `pipeline/ratelimit.go`, `pipeline/queue.go` | `TestHTTPRateLimitReturns429`, `TestBackendOutageBackpressureAndRecovery` |
-| **D**oS: memory growth from client-chosen keys (`service.name`, trace IDs) | Every map keyed by client data is capped: rate-limit keys (LRU), latency windows (LRU), floor buckets (cap), sampler buffer (`max_spans`/`max_traces`), decision cache (FIFO). Service names are truncated to 256 bytes. | `pipeline/*` | `TestRateLimiterOversizedRequestAndCaps`, `TestFloorBucketCap`, `TestMemoryCapEvictsOldest`, `TestTraceThatNeverEnds` |
+| **D**oS: memory growth from client-chosen keys (`service.name`, trace IDs) | Every map keyed by client data is capped: rate-limit keys (LRU), latency windows (LRU), floor buckets (cap), sampler buffer (`max_spans`/`max_traces`, including traces held waiting for a root that never comes), decision cache (FIFO). Service names are truncated to 256 bytes. | `pipeline/*` | `TestRateLimiterOversizedRequestAndCaps`, `TestFloorBucketCap`, `TestMemoryCapEvictsOldest`, `TestTraceThatNeverEnds`, `TestRootlessWaitRespectsMemoryCaps` |
 | **D**oS: metric cardinality explosion | No metric label is derived from span content. The tenant label is limited to configured tenants plus `other`. | `telemetry/metrics.go`, `receiver/admission.go` | review rule in CONTRIBUTING |
 | **I**nformation disclosure: PII or secrets forwarded to backends | Redaction runs before sampling, batching, export and disk: key rules, value detectors (email, bearer, JWT, Luhn-validated cards), GenAI content redacted by default, nested values depth-limited (deeper values are replaced) | `pipeline/redact.go`, `pipeline/creditcard.go` | `TestNoPIISurvivesRedaction`, `FuzzRedact`, `TestTruncateDoesNotLeakPartialEmail`, e2e `TestEndToEndBothTransports` |
 | **E**levation: tenant A consumes tenant B's quota | Buckets are keyed by the authenticated tenant (`key: tenant`) | `receiver/admission.go` | `TestRateLimiterAdmitsAndRejects` |
@@ -95,13 +95,14 @@ values to get fresh buckets. Use `key: tenant` with authentication for abuse res
 ## Supply chain
 
 - Dependencies are pinned in `go.sum`; `go mod verify` runs in the image build. `govulncheck`
-  and dependency review run in CI, and Dependabot handles updates weekly.
+  runs in CI, and Dependabot handles updates weekly.
 - GitHub Actions are pinned to full commit SHAs, workflows default to `contents: read`, and
   checkouts do not persist credentials.
 - The container is built `CGO_ENABLED=0` with `-trimpath` on a distroless `static` base,
   runs as non-root (65532), uses base images pinned by digest, and is scanned by Trivy.
   The compose file runs it `read_only` with all capabilities dropped and `no-new-privileges`.
-- CodeQL (`security-and-quality`), OpenSSF Scorecard, and `gosec` via golangci-lint.
+- The public repository runs `gosec` via golangci-lint, CodeQL and OpenSSF Scorecard
+  on pushes to main. Dependency review runs on pull requests.
 
 ## Residual risks
 

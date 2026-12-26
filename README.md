@@ -1,16 +1,15 @@
 # Tollgate
 
 [![CI](https://github.com/raorupesh/tollgate/actions/workflows/ci.yml/badge.svg)](https://github.com/raorupesh/tollgate/actions/workflows/ci.yml)
-[![CodeQL](https://github.com/raorupesh/tollgate/actions/workflows/codeql.yml/badge.svg)](https://github.com/raorupesh/tollgate/actions/workflows/codeql.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Go](https://img.shields.io/badge/go-1.27-00ADD8)
 
 [Interactive case study and 90-second demo](https://rupeshwar.com/tollgate/) · [Read the case study on GitHub](portfolio/Tollgate-Case-Study.md)
 
 **An OTLP trace gateway in Go.** Tollgate sits between your services and your trace backend.
-It accepts OTLP over gRPC and HTTP, **keeps 100% of error and slow traces**, samples the rest,
-**removes sensitive data** (including LLM prompts), and **pushes back instead of falling over**
-when the backend is overloaded.
+It accepts OTLP over gRPC and HTTP, **keeps error and slow traces** (even when the error
+arrives after the trace was decided), samples the rest, **removes sensitive data** (including
+LLM prompts), and **pushes back instead of falling over** when the backend is overloaded.
 
 ```mermaid
 flowchart LR
@@ -32,9 +31,9 @@ flowchart LR
 | **Auth and quotas** | Bearer tokens mapped to tenants (checked before the body is read); per-tenant or per-service token buckets |
 | **Backpressure** | Bounded queues end to end. When full, clients get **retryable** 429 + `Retry-After` / `RESOURCE_EXHAUSTED` + `RetryInfo`, per the OTLP spec. Memory never grows unbounded. |
 | **Redaction** | Drop, HMAC-hash or redact attributes by key; mask emails, bearer tokens, JWTs and card numbers (IIN + **Luhn** validated); redact or truncate **GenAI prompt/completion** content |
-| **Tail sampling** | Keep every error trace, traces slower than the service's rolling **p99**, and debug-flagged traces; deterministic probabilistic sampling for the rest; hard memory caps; late-span decision cache |
+| **Tail sampling** | Keep every error trace, traces slower than the service's rolling **p99**, and debug-flagged traces; deterministic probabilistic sampling for the rest; waits longer for a missing root span; a **late error or slow root overrides an earlier drop**; hard memory caps; sharded by trace ID so workers do not share one lock |
 | **Causeway floor policy** | Guarantees ≥ N SERVER/CONSUMER spans per service per minute, spread across the minute, so RCA signals survive aggressive sampling |
-| **Export** | OTLP/HTTP and OTLP/gRPC with spec-correct retry classification, exponential backoff + jitter, optional **crash-safe disk queue** with replay |
+| **Export** | OTLP/HTTP and OTLP/gRPC with spec-correct retry classification, exponential backoff + jitter, optional **crash-safe disk queue** with replay; per-exporter `queue_full_policy` so a slow backend need not stall the others |
 | **Operations** | Prometheus metrics, `/healthz`, `/readyz`, opt-in pprof, config **hot reload**, ordered graceful shutdown |
 
 ## Quick start
@@ -92,18 +91,31 @@ Every requirement maps to a test ([traceability matrix](docs/SDLC.md#requirement
 Highlights:
 
 - **Every error trace is kept at every sampling rate** (p = 0 … 1): `TestErrorTracesAlwaysKept`.
+- **A late error or slow root still keeps its trace** after the rest was dropped
+  (`TestLateErrorOverridesDrop`, `TestLateSlowRootOverridesDrop`, `TestEvictedTraceLateErrorIsKept`).
+  Spans dropped before the override cannot be recovered, so such a trace is partial; see
+  [the limits](docs/SAMPLING.md#limits).
 - **No test PII string survives redaction** in names, attributes, events, links, nested values
   or status messages: `TestNoPIISurvivesRedaction`, plus the `FuzzRedact` property fuzzer.
 - **Backend down:** clients get 429 + `Retry-After` with the queue held at its bound, and
   traffic recovers on its own (`TestBackendOutageBackpressureAndRecovery`). With a disk queue,
   data is buffered and replayed instead (`TestBackendOutageDiskQueue`).
 - **A trace that never ends** cannot exhaust memory: `TestTraceThatNeverEnds`.
+- **One slow backend does not stall the others** with `queue_full_policy: drop`
+  (`TestQueueFullPolicyIsolatesExporters`).
 - End-to-end tests run the real gateway over both transports with `goleak`; CI runs everything
   under `-race`.
 
-Performance (laptop, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)): **~89k spans/s per core**
-through decode → redact → regroup → encode. A profiling pass cut hot-path allocations by
-**45%**. In a real-binary load test, 68k spans passed through with zero rejections at a 41 MB working set.
+Performance (laptop, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). These are different
+measurements; do not compare them directly:
+
+- **Micro-benchmark, one goroutine, no network:** ~89k spans/s through
+  decode → redact → regroup → encode. A profiling pass cut hot-path allocations by **45%**.
+- **Tail sampler, 8 goroutines:** sharding by trace ID raised throughput about **1.6×** over
+  a single lock (~187k → ~307k spans/s).
+- **Real-binary load test:** 68,316 spans in 20 s (~3.4k spans/s) with zero rejections at a
+  41 MB working set. The load generator on the same laptop set that rate, so it is not the
+  gateway's limit. Per-core gateway throughput has not been measured yet.
 
 ## Documentation
 
@@ -137,9 +149,12 @@ A natural next step is to port the floor policy to a custom Collector processor 
 
 ## Project status
 
-Core gateway: complete and tested. Open items: per-core throughput numbers on dedicated
-hardware, the sampling-vs-accuracy experiment against Causeway, a Helm chart, and a Collector
-processor port. See [CHANGELOG.md](CHANGELOG.md).
+Core gateway: complete and tested on a single replica. Open items: per-core throughput numbers
+on dedicated hardware, the sampling-vs-accuracy experiment against Causeway (not run), routing
+spans by trace ID across replicas (today that needs a trace-aware load balancer in front; see
+[Operations](docs/OPERATIONS.md#running-several-replicas)), a Helm chart, and a Collector
+processor port. See [GitHub Actions](https://github.com/raorupesh/tollgate/actions)
+for current check results and [CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## Contributing and security
 

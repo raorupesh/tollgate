@@ -39,9 +39,9 @@ diagram in [DATA_MODEL.md](DATA_MODEL.md#3-configuration-schema).
 | `pipeline` | restart | queue bounds, workers, `retry_after` |
 | `rate_limit` | **live** | limits, key mode, overrides |
 | `redaction` | **live** | rules are recompiled and swapped atomically |
-| `sampling` | **live** | probability, policies, floor, caps, `tick_interval` (applies at once) |
+| `sampling` | **live**, except `shards` | probability, policies, floor, caps, `decision_wait`, `max_decision_wait`, `tick_interval` (applies at once). `shards` needs a restart. |
 | `batch` | restart | |
-| `exporters` | restart | |
+| `exporters` | restart | includes `queue_full_policy` |
 | `log` | restart | |
 | `shutdown_timeout` | restart | |
 
@@ -49,6 +49,15 @@ When the file changes, Tollgate parses and validates it, then applies the live s
 the file is invalid it logs the error and keeps the previous config
 (`tollgate_config_reloads_total{result="failure"}`). Changes to restart-only sections are
 logged as `config sections changed that require a restart`.
+
+## Keys that need a decision
+
+| Key | Default | Choose |
+|---|---|---|
+| `sampling.decision_wait` | `10s` | how long most traces are buffered. Longer catches more slow traces whole, at the cost of memory and export delay. |
+| `sampling.max_decision_wait` | larger of `30s` and `decision_wait` | Total time from first observation for a trace without a root. An explicit value must be at least `decision_wait`. Set them equal to disable extra waiting. |
+| `sampling.shards` | `0` (one per CPU) | number of sampler shards, 1–256. The memory caps and decision cache are split evenly across them. Restart to change. |
+| `exporters[].queue_full_policy` | `block` | `block` waits for queue space, propagating pressure to clients. `drop` skips that wait and spills synchronously to disk if enabled. Otherwise it counts a drop with `reason="queue_full"`. |
 
 ## Minimal production example
 

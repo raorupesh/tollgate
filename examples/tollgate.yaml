@@ -100,7 +100,11 @@ redaction:
 sampling:
   enabled: true
   decision_wait: 10s
+  # A trace still missing its root span after decision_wait waits up to this
+  # long for it (late roots often carry the error or the latency).
+  max_decision_wait: 30s
   tick_interval: 1s
+  shards: 0 # 0 = one per core; memory caps are split across shards (restart to change)
   max_traces: 50000 # hard memory caps; oldest trace is decided early when hit
   max_spans: 200000
   decision_cache_size: 100000
@@ -142,6 +146,10 @@ exporters:
     #  Authorization: CAUSEWAY_AUTH_HEADER
     workers: 2
     queue_size: 16
+    # When this exporter's queue is full: block (backpressure; protects data)
+    # or drop (spill to disk_queue if enabled, else drop and count; a dead
+    # backend can then not slow the other exporters).
+    queue_full_policy: block
     retry:
       enabled: true
       initial_interval: 500ms

@@ -291,8 +291,12 @@ pipeline:
 	cfg.Exporters[0].Retry.MaxElapsedTime = retryForever
 	a := startApp(t, cfg, "")
 
+	// Keep sending until the pipeline's bounded buffers fill. A fixed
+	// request count made this timing-dependent: on a fast machine all
+	// requests could finish before the batcher had flushed enough to block.
 	rejected := false
-	for i := range 200 {
+	deadline := time.Now().Add(15 * time.Second)
+	for i := 0; time.Now().Before(deadline); i++ {
 		resp := postHTTP(t, a, payload("web", uint64(i*100), 50, 0))
 		if resp.StatusCode == http.StatusTooManyRequests {
 			if resp.Header.Get("Retry-After") != "1" {

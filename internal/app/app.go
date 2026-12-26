@@ -230,6 +230,9 @@ func (a *App) Reload(cfg *config.Config) error {
 			restart = append(restart, name)
 		}
 	}
+	if old.Sampling.Shards != cfg.Sampling.Shards {
+		restart = append(restart, "sampling.shards") // the sampler's shard count is fixed at startup
+	}
 	if len(restart) > 0 {
 		a.logger.Warn("config sections changed that require a restart to take effect", "sections", strings.Join(restart, ","))
 	}

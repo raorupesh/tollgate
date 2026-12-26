@@ -42,6 +42,26 @@ func TestParseMinimalAppliesDefaults(t *testing.T) {
 	}
 }
 
+func TestSamplingAndExporterLimits(t *testing.T) {
+	const longWait = minimal + "sampling:\n  decision_wait: 45s\n"
+	cfg, err := Parse([]byte(longWait))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Sampling.MaxDecisionWait != 45*time.Second || cfg.Exporters[0].QueueFullPolicy != "block" {
+		t.Fatal("legacy configuration should preserve the decision window and blocking exports")
+	}
+	for key, input := range map[string]string{
+		"max_decision_wait": longWait + "  max_decision_wait: 30s\n",
+		"shards":            minimal + "sampling:\n  shards: 257\n",
+		"queue_full_policy": minimal + "    queue_full_policy: discard\n",
+	} {
+		if _, err := Parse([]byte(input)); err == nil || !strings.Contains(err.Error(), key) {
+			t.Errorf("expected validation error for %s, got %v", key, err)
+		}
+	}
+}
+
 func TestParseRetryDisabledIsPreserved(t *testing.T) {
 	cfg, err := Parse([]byte(minimal + "    retry:\n      enabled: false\n"))
 	if err != nil {

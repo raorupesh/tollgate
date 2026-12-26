@@ -55,12 +55,14 @@ All metrics carry the `tollgate_` prefix.
 | `sampler_buffered_spans`, `sampler_buffered_traces` | gauge | track tail-sampler memory |
 | `sampler_evictions_total` | counter | see whether the sampler cap is too small for the traffic |
 | `sampler_late_spans_total{decision}` | counter | judge whether `decision_wait` is too short |
+| `sampler_decision_overrides_total{reason}` | counter | see dropped traces rescued by a late error, slow root or debug span (each one is a partial trace) |
+| `sampler_awaiting_root_traces` | gauge | see traces held past `decision_wait` because their root has not arrived |
 | `sampler_floor_kept_traces_total` | counter | see how much the floor adds |
 | `sampler_spans_total{decision}` | counter | see the span-level keep ratio |
 | `redactions_total{rule,action}` | counter | confirm redaction rules fire |
 | `batches_flushed_total{trigger}`, `batch_spans` | counter/histogram | see why batches flush and how full they are |
 | `exporter_spans_exported_total{exporter}` | counter | see the export rate |
-| `exporter_spans_failed_total{exporter,reason}` | counter | see data loss by reason |
+| `exporter_spans_failed_total{exporter,reason}` | counter | see data loss by reason (`queue_full` only with `queue_full_policy: drop` and no disk queue) |
 | `exporter_request_duration_seconds{exporter,result}` | histogram | measure backend latency |
 | `exporter_retries_total{exporter}`, `exporter_healthy{exporter}` | counter/gauge | see backend health |
 | `exporter_queue_batches{exporter}` | gauge | see batches waiting for an export worker |
@@ -102,8 +104,12 @@ groups:
    `rate_limit.overrides` (hot-reloadable) or talk to the tenant.
 3. `queue_full`: the pipeline is slower than ingest. Check `exporter_healthy` and
    `exporter_request_duration_seconds`. If the backend is slow, this is backpressure working as
-   designed: SDKs retry with backoff. If the backend is healthy and the CPU is saturated, scale
-   out (the deterministic sampling means replicas agree on decisions) or add `pipeline.workers`.
+   designed: SDKs retry with backoff. If the backend is healthy and the CPU is saturated, give
+   the replica more CPU and `pipeline.workers` (the sampler is sharded per CPU), or add replicas
+   behind a trace-aware load balancer ([below](#running-several-replicas)).
+4. If only one of several backends is slow, it is holding up the others. Set
+   `queue_full_policy: drop` on the less important exporter (with a disk queue if its data
+   must not be lost).
 
 **Backend outage**
 - Without a disk queue: exporters retry for `max_elapsed_time`, then the queue fills, then
@@ -113,11 +119,22 @@ groups:
   `diskqueue_replayed_total`.
 
 **`sampler_evictions_total` rising**: there are more in-flight traces than
-`max_traces`/`max_spans` allow for `decision_wait`. Either raise the caps (check memory
-first) or lower `decision_wait`. Evicted traces are decided early, not lost.
+`max_traces`/`max_spans` allow for `decision_wait` (or `max_decision_wait`, for traces whose
+root has not arrived). Either raise the caps (check memory first) or lower the waits; check
+`sampler_awaiting_root_traces` first. Evicted traces are decided early, not lost.
 
 **`sampler_late_spans_total` high**: spans arrive after their trace was decided. Raise
 `decision_wait` or `decision_cache_ttl`.
+
+**`sampler_decision_overrides_total` rising**: errors or slow roots arrive after their trace was
+dropped, so the kept trace is missing its earlier spans. Raise `decision_wait` if the spans
+come from long-running work, or `max_decision_wait` if the root ends late.
+
+**`sampler_awaiting_root_traces` high**: many traces have no root span, often because the root
+is created by a service that does not send to this gateway, or because the gateway runs as
+several replicas without trace-ID routing. Those traces wait `max_decision_wait` and use
+memory meanwhile; lower `max_decision_wait` (down to `decision_wait`) if the root will never
+come.
 
 **Memory higher than expected**: take a heap profile (`admin.pprof: true`, then
 `go tool pprof http://127.0.0.1:8888/debug/pprof/heap`). The dominant terms are
@@ -135,6 +152,25 @@ Approximate steady-state memory:
 With the defaults (200k + 200k + 2 × 16 × 8192 ≈ 660k spans), budget about **1–1.3 GiB** of
 memory limit for worst-case backpressure. The smoke test idles at around 40 MiB.
 
+`sampling.max_spans` is a hard cap, but how full it gets depends on how long traces stay
+buffered: `decision_wait` for most, up to `max_decision_wait` (default 30s) for traces whose
+root has not arrived. If many traces never send a root, the buffer fills sooner and evicts
+more. The caps are split evenly across `sampling.shards`.
+
+## Running several replicas
+
+The tail policies (errors, latency, debug, floor) need every span of a trace on the same
+replica. Only the probabilistic check agrees across replicas without help. With round-robin
+load balancing, one replica can keep its part of an error trace while another drops the rest
+([ADR 0007](adr/0007-replicas-need-trace-id-routing.md)).
+
+- One replica is the supported layout. Scale it up: the sampler uses one shard per CPU.
+- For more than one replica, put a **trace-aware load balancer** in front that routes by trace
+  ID, for example an OpenTelemetry Collector with the `loadbalancing` exporter and
+  `routing_key: traceID`.
+- Tollgate does not yet route spans between replicas itself (consistent hashing is future
+  work).
+
 ## Hardening checklist
 
 - [ ] `auth.enabled: true`, with tokens from `token_file` (mounted secret) or `token_sha256`
@@ -150,6 +186,7 @@ memory limit for worst-case backpressure. The smoke test idles at around 40 MiB.
       `deploy/docker-compose.yaml`)
 - [ ] CPU and memory limits set from the capacity formula above
 - [ ] Alerts from this page wired up
+- [ ] One replica, or several behind a load balancer that routes by trace ID
 - [ ] `tollgate -validate` runs in the deploy pipeline
 
 ## Kubernetes notes

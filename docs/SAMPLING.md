@@ -1,8 +1,9 @@
 # Sampling approach
 
 Tollgate makes **tail-based** decisions: it waits until a trace has (probably) finished, then
-keeps or drops the trace as a whole. That lets it keep 100% of the traces worth investigating
-(errors, slow requests) while sampling routine traffic hard.
+keeps or drops the trace as a whole. That lets it keep the traces worth investigating
+(errors, slow requests) while sampling routine traffic hard. The guarantee has limits, which
+are listed [below](#limits).
 
 ## Why tail sampling
 
@@ -23,17 +24,57 @@ because data reaches the backend `decision_wait` later.
 
 **Deterministic probabilistic sampling.** The trace ID is mixed with SplitMix64 and compared
 against `p × 2⁶⁴`. Every Tollgate replica, and every late span of a trace, therefore makes
-the same decision with no coordination. Mixing matters because not every SDK generates fully
-random trace IDs.
+the same *probabilistic* decision with no coordination. Mixing matters because not every SDK
+generates fully random trace IDs. This agreement covers policy 4 only. The error, latency,
+debug and floor policies look at the spans one replica holds, so replicas that each see part
+of a trace can disagree (see [Multiple replicas](#multiple-replicas)).
+
+**Waiting for the root.** The root span often carries the error or the latency that decides a
+trace, and it usually ends last. A trace whose root has not arrived when `decision_wait` ends
+keeps waiting, up to `max_decision_wait` from its first span
+(`tollgate_sampler_awaiting_root_traces`). It is decided as soon as the root arrives, or at
+`max_decision_wait` with the spans it has. Set `max_decision_wait` equal to `decision_wait`
+to turn the extra wait off.
 
 **Late spans.** After a decision, the trace ID goes into a bounded cache for
 `decision_cache_ttl`. Spans that arrive later follow the cached decision immediately instead
-of starting a new buffer.
+of starting a new buffer, with one exception: a late span that would have kept the trace (an
+`ERROR` span, a root slower than the latency threshold, or a debug span) **overrides a cached
+drop**. That span and every later span of the trace are kept, and
+`tollgate_sampler_decision_overrides_total{reason}` counts the override. A late span never
+turns a keep into a drop.
 
 **Memory caps.** When `max_spans` or `max_traces` is reached, the oldest trace is decided
 early with the spans it has (`tollgate_sampler_evictions_total`). An error trace evicted
-early is still kept, and later spans of that trace follow the cached decision. A trace that
-never ends therefore cannot exhaust memory: there is a unit test for exactly that.
+early is still kept. If an evicted trace was dropped and its error arrives later, the
+override above keeps the rest. A trace that never ends therefore cannot exhaust memory: there
+is a unit test for exactly that.
+
+**Sharding.** The buffer is split into `sampling.shards` shards by trace ID (default: one per
+CPU), each with its own lock, decision cache and an equal share of `max_traces`, `max_spans`
+and `decision_cache_size`. Every span of a trace lands on the same shard, so decisions are
+unchanged. The latency windows and the floor policy are shared by all shards.
+
+## Limits
+
+- **Partial traces.** Tollgate does not keep dropped spans, so an override cannot bring back
+  spans dropped before it. A trace saved by a late error contains the spans that arrived from
+  the override on. The same holds for a trace evicted early under memory pressure.
+- **Expired cache.** A span arriving after `decision_cache_ttl` (or after its cache entry was
+  pushed out by `decision_cache_size`) starts a new buffer and is decided on its own.
+- **`keep_errors: false`** or **`latency.enabled: false`** turns the matching override off.
+
+### Multiple replicas
+
+The tail policies need every span of a trace on the same replica. With a plain round-robin
+load balancer, replica A can see the error and keep its half while replica B sees only
+successful spans and drops its half. Only the probabilistic check is guaranteed to agree.
+
+To run more than one replica, put a **trace-aware load balancer** in front that routes by
+trace ID, for example the OpenTelemetry Collector's `loadbalancing` exporter with
+`routing_key: traceID`. Built-in routing between Tollgate replicas (consistent hashing on the
+trace ID) is not implemented; see
+[ADR 0003](adr/0003-deterministic-probabilistic-sampling.md).
 
 ## The Causeway floor policy
 
@@ -108,8 +149,8 @@ while storing far fewer spans.
 | 1% | probabilistic | _pending_ | _pending_ | _pending_ |
 | 1% | tail + floor | _pending_ | _pending_ | _pending_ |
 
-The results are not measured yet; this needs the Causeway corpus. Either outcome is worth
-publishing. If there is no difference, the honest finding is "probabilistic sampling is fine
+**Status: not run.** It needs the labelled incident corpus from Causeway, which is not part
+of this repository, so every cell above is pending. Either outcome is worth publishing. If there is no difference, the honest finding is "probabilistic sampling is fine
 down to X%".
 
 The two configurations are expressed in Tollgate config as follows:

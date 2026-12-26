@@ -17,8 +17,40 @@ Reproduce with `make bench`, or
 | `BenchmarkRedactString` | value detectors on a typical 80-byte attribute | **422 ns, 0 allocs** |
 | `BenchmarkTailSamplerAdd` | buffer and decide 500 spans (100 traces) | **~1.45 M spans/s per core** |
 
-The `-cpu=4` results match `-cpu=1`, as expected: each benchmark is one goroutine. Gateway
-throughput scales with `pipeline.workers`.
+The `-cpu=4` results match `-cpu=1`, as expected: each of these benchmarks is one goroutine,
+so they say nothing about multi-core scaling. That is measured separately below.
+
+Re-run on 2026-12-23 after the sampler was sharded, `BenchmarkTailSamplerAdd` gave 1.9–2.4 M
+spans/s and `BenchmarkDecodeProcessEncode` 107–117k spans/s on the same laptop. The change did
+not slow the single-core path; the higher numbers are laptop noise (thermal and turbo state),
+so the table keeps the original, lower measurements.
+
+### Tail sampler under concurrent workers
+
+`BenchmarkTailSamplerAddParallel` calls `Add` from `GOMAXPROCS` goroutines at once, each with a
+new one-span trace, using the default sampling config. `shards=1` is the old single-lock
+design; `shards=auto` is the default (one shard per CPU). Median of 5 runs, spans/s:
+
+| `-cpu` | `shards=1` | `shards=auto` | Speed-up |
+|---|---|---|---|
+| 1 | 191,584 | 221,101 | (both one shard; the gap is noise) |
+| 2 | 193,972 | 229,460 | 1.2× |
+| 4 | 191,851 | 266,411 | 1.4× |
+| 8 | 186,550 | 306,900 | **1.6×** |
+
+Reproduce with
+`go test -run='^$' -bench=TailSamplerAddParallel -benchmem -cpu=1,2,4,8 -count=5 ./internal/pipeline`.
+
+Read it with care:
+
+- With one lock, adding cores bought nothing. Before sharding, a mutex profile put 85% of mutex
+  wait in `TailSampler.Add`, and time per span roughly doubled from 1 to 8 cores.
+- Sharding helps, but not linearly: about a third of CPU goes to garbage collection, the shared
+  latency/floor lock is still taken once per decided trace, and the laptop has 4 physical
+  cores (8 threads).
+- 32 or 64 shards measured slower than one per CPU, so the default stays at one per CPU.
+- Runs of the same configuration varied from 170k to 318k spans/s. Treat the table as a
+  direction, not a number to quote; the per-core numbers in section 3 are the ones that count.
 
 ### Optimisation case study: 45% fewer allocations on the hot path
 
@@ -70,7 +102,10 @@ Setup: `telemetrygen` (from opentelemetry-collector-contrib, v0.167) → **gatew
 **Sustained load:** `telemetrygen --rate 2000 --workers 4 --duration 20s --child-spans 2` gave
 68,316 spans in 20 s, with **0 rejections, 0 export failures**, the sampler buffer drained to
 0 afterwards, and gateway A at **41 MB working set and 3 CPU-seconds** for the whole session.
-The load generator on the same 4-core laptop was the bottleneck, not the gateway.
+That is about **3.4k spans/s**. The load generator on the same 4-core laptop was the
+bottleneck, not the gateway, so this is a correctness-under-load result, not a throughput
+limit. Do not compare it with the micro-benchmark numbers in section 1, which exclude the
+network, gRPC and the load generator.
 
 ## 3. Throughput per core (pending)
 

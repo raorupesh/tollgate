@@ -186,9 +186,16 @@ type GenAIRedactionConfig struct {
 
 // SamplingConfig configures the tail sampler and the Causeway floor policy.
 type SamplingConfig struct {
-	Enabled           bool          `yaml:"enabled"`
-	DecisionWait      time.Duration `yaml:"decision_wait"`
-	TickInterval      time.Duration `yaml:"tick_interval"`
+	Enabled      bool          `yaml:"enabled"`
+	DecisionWait time.Duration `yaml:"decision_wait"`
+	// MaxDecisionWait lets a trace whose root span has not arrived after
+	// DecisionWait wait longer, up to this total, for its root.
+	MaxDecisionWait time.Duration `yaml:"max_decision_wait"`
+	TickInterval    time.Duration `yaml:"tick_interval"`
+	// Shards splits the sampler by trace ID so workers do not contend on one
+	// lock (0 = GOMAXPROCS). Memory caps are divided across shards. Needs a
+	// restart to change.
+	Shards            int           `yaml:"shards"`
 	MaxTraces         int           `yaml:"max_traces"`
 	MaxSpans          int           `yaml:"max_spans"`
 	DecisionCacheSize int           `yaml:"decision_cache_size"`
@@ -254,6 +261,11 @@ type ExporterConfig struct {
 	Workers        int               `yaml:"workers"`
 	QueueSize      int               `yaml:"queue_size"`
 	DiskQueue      DiskQueueConfig   `yaml:"disk_queue"`
+	// QueueFullPolicy is what Submit does when this exporter's queue is
+	// full: "block" (backpressure, protects data) or "drop" (spill to the
+	// disk queue if enabled, otherwise drop and count; protects the other
+	// exporters from a dead backend).
+	QueueFullPolicy string `yaml:"queue_full_policy"`
 }
 
 // TLSClientConfig configures TLS towards a backend.
@@ -312,11 +324,27 @@ func Load(path string) (*Config, error) {
 // falling back to defaults.
 func Parse(data []byte) (*Config, error) {
 	cfg := Default()
+	defaultMaxWait := cfg.Sampling.MaxDecisionWait
 	cfg.Exporters = nil
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	// Older configs can have a decision_wait longer than the new default.
+	// Only extend an omitted maximum. Explicit shorter limits are errors.
+	if cfg.Sampling.DecisionWait > defaultMaxWait && cfg.Sampling.MaxDecisionWait == defaultMaxWait {
+		var supplied struct {
+			Sampling struct {
+				MaxWait *time.Duration `yaml:"max_decision_wait"`
+			} `yaml:"sampling"`
+		}
+		if err := yaml.Unmarshal(data, &supplied); err != nil {
+			return nil, fmt.Errorf("parse sampling limits: %w", err)
+		}
+		if supplied.Sampling.MaxWait == nil {
+			cfg.Sampling.MaxDecisionWait = cfg.Sampling.DecisionWait
+		}
 	}
 	cfg.applyExporterDefaults()
 	if err := cfg.Validate(); err != nil {

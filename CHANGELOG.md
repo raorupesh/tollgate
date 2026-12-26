@@ -38,9 +38,35 @@ All notable changes to this project are documented here. The format follows
   Scorecard, dependency review, container build and Trivy scan.
 - Docs: workflow diagrams for every pipeline stage (`docs/WORKFLOWS.md`) and ER diagrams of
   the OTLP model, runtime entities and config schema (`docs/DATA_MODEL.md`).
+- `sampling.max_decision_wait` (default 30s): a trace whose root span has not arrived when
+  `decision_wait` ends waits for it up to this long, and is decided as soon as it arrives.
+  New gauge `tollgate_sampler_awaiting_root_traces`.
+- `sampling.shards` (default one per CPU, restart to change): the tail sampler is split by
+  trace ID so pipeline workers no longer share one lock. About 1.6× sampler throughput on 8
+  logical cores in `BenchmarkTailSamplerAddParallel`.
+- `exporters[].queue_full_policy` (`block` default, or `drop`): with `drop`, a full exporter
+  queue spills to disk or drops and counts (`reason="queue_full"`) instead of stalling every
+  other exporter.
+- ADRs 0007–0010: trace-ID routing for replicas, late override and root wait, sampler
+  sharding, exporter queue-full policy.
 
 ### Fixed
 
+- A late `ERROR` span, slow root or debug span now keeps a trace that was already dropped.
+  Before, the cached "drop" discarded it, so an error that arrived after `decision_wait` (or
+  after a memory-cap eviction) was lost. New counter
+  `tollgate_sampler_decision_overrides_total{reason}`. Spans dropped before the override are
+  not recovered.
+- Docs no longer say deterministic sampling makes the gateway scale horizontally. Only the
+  probabilistic check agrees across replicas; several replicas need a trace-aware load
+  balancer that routes by trace ID (ADR 0007).
+- Docs no longer say throughput scales with `pipeline.workers` (the sampler lock prevented
+  it), and keep the single-goroutine micro-benchmark apart from the load-test rate.
+- Documented when CodeQL, dependency review and Scorecard run.
+- Existing configurations with `decision_wait` above 30 seconds keep that window
+  when `max_decision_wait` is omitted.
+- `TestBackendOutageBackpressureAndRecovery` sends until a deadline instead of a fixed number
+  of requests. With a fixed count it was timing-dependent and failed intermittently.
 - A hot-reloaded `sampling.tick_interval` now applies immediately; it was ignored until restart.
 - `exporters[].retry.jitter: 0` is honoured; it was silently replaced by the 0.2 default.
 - Exporter header names and values are validated, so a malformed header fails at startup

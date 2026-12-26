@@ -103,6 +103,8 @@ erDiagram
   FLAT_SPAN }o--|| RESOURCE_REF : "shares"
   FLAT_SPAN }o--|| SCOPE_REF : "shares"
   RESOURCE_REF }o--|| SERVICE : "service.name"
+  SAMPLER_SHARD ||--o{ TRACE_ENTRY : "owns, by trace_id hash"
+  SAMPLER_SHARD ||--o{ DECISION_CACHE_ENTRY : "owns, by trace_id hash"
   TRACE_ENTRY ||--|{ FLAT_SPAN : "buffers until decided"
   TRACE_ENTRY ||--|| DECISION_CACHE_ENTRY : "decision remembered as"
   SERVICE ||--o| LATENCY_WINDOW : "root durations"
@@ -146,13 +148,21 @@ erDiagram
     bytes trace_id FK
     pointer span "the redacted OTLP span"
   }
+  SAMPLER_SHARD {
+    int index PK "0 to sampling.shards - 1"
+    int max_traces "share of sampling.max_traces"
+    int max_spans "share of sampling.max_spans"
+    int span_count
+  }
   TRACE_ENTRY {
     bytes trace_id PK
-    time first_seen "decided at first_seen + decision_wait"
+    time first_seen "due at first_seen + decision_wait"
+    bool has_root "if false when due, waits up to max_decision_wait"
+    bool awaiting_root "on the shard's awaiting-root list"
   }
   DECISION_CACHE_ENTRY {
     bytes trace_id PK
-    bool keep
+    bool keep "a late error, slow root or debug span can flip drop to keep"
     time expires "now + decision_cache_ttl"
   }
   LATENCY_WINDOW {
@@ -178,6 +188,7 @@ erDiagram
   EXPORTER {
     string name PK
     string type "otlphttp or otlpgrpc"
+    string queue_full_policy "block or drop"
     bool healthy "false after a retryable failure"
   }
   EXPORT_ITEM {
@@ -198,13 +209,14 @@ are chosen by whoever sends the spans:
 |---|---|---|---|
 | `INGEST_REQUEST` | ingest queue | `pipeline.queue_size` requests and `pipeline.queue_max_spans` spans | retryable 429 / `RESOURCE_EXHAUSTED` |
 | `RATE_BUCKET` | rate limiter | `rate_limit.max_keys` | least recently used bucket evicted |
-| `TRACE_ENTRY` + its spans | tail sampler | `sampling.max_traces` and `sampling.max_spans` | oldest trace decided early |
-| `DECISION_CACHE_ENTRY` | tail sampler | `sampling.decision_cache_size`, `decision_cache_ttl` | oldest entry evicted |
+| `SAMPLER_SHARD` | tail sampler | `sampling.shards` (0 = one per CPU, at most 256) | n/a, fixed at startup |
+| `TRACE_ENTRY` + its spans | sampler shard | its share of `sampling.max_traces` and `sampling.max_spans`; at most `max_decision_wait` | oldest trace in the shard decided early, awaiting-root traces first |
+| `DECISION_CACHE_ENTRY` | sampler shard | its share of `sampling.decision_cache_size`; `decision_cache_ttl` | oldest entry evicted |
 | `LATENCY_WINDOW` | latency tracker | `sampling.latency.max_services` | least recently used service evicted |
 | `FLOOR_BUCKET` | floor policy | `sampling.floor.max_services` × 3 open minutes | new (service, minute) not tracked |
 | `SERVICE_ESTIMATE` | floor policy | `sampling.floor.max_services` | new services not estimated (greedy floor) |
 | `BATCH` | batcher | `batch.max_spans`, `batch.max_bytes` | flushed |
-| `EXPORT_ITEM` | exporter queue | `exporters[].queue_size` | `Submit` blocks (backpressure) |
+| `EXPORT_ITEM` | exporter queue | `exporters[].queue_size` | `block`: `Submit` waits (backpressure); `drop`: spilled or dropped and counted |
 | `DISK_SEGMENT` | disk | `exporters[].disk_queue.max_bytes` | batch dropped and counted |
 | `TENANT`, `TOKEN_DIGEST`, `EXPORTER` | config | fixed at startup | n/a |
 
@@ -347,7 +359,9 @@ erDiagram
   SAMPLING {
     bool enabled "true"
     duration decision_wait "10s"
+    duration max_decision_wait "30s, wait for a missing root"
     duration tick_interval "1s"
+    int shards "0 means one per CPU, restart only"
     int max_traces "50000"
     int max_spans "200000"
     int decision_cache_size "100000"
@@ -391,6 +405,7 @@ erDiagram
     duration timeout "10s"
     int workers "2"
     int queue_size "16"
+    string queue_full_policy "block or drop"
   }
   RETRY {
     bool enabled "true"
@@ -432,5 +447,6 @@ Rules that span several entities, enforced by validation at startup and on every
   is empty or missing fails startup.
 - Secrets never appear as values: an `Authorization` entry in `headers`, or credentials in an
   exporter URL, are rejected.
-- `sampling.tick_interval` ≤ `sampling.decision_wait`; `latency.min_samples` ≤
-  `latency.window_size`.
+- `sampling.tick_interval` ≤ `sampling.decision_wait` ≤ `sampling.max_decision_wait`;
+  `sampling.shards` between 0 and 256; `latency.min_samples` ≤ `latency.window_size`.
+- `exporters[].queue_full_policy` is `block` or `drop`.

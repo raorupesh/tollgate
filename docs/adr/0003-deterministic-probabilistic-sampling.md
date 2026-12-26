@@ -1,6 +1,6 @@
 # 0003. Probabilistic sampling is a deterministic function of the trace ID
 
-- Status: Accepted
+- Status: Accepted. Its scaling consequence is corrected by [0007](0007-replicas-need-trace-id-routing.md).
 - Date: 2026-12-20
 
 ## Context
@@ -21,5 +21,7 @@ SDKs whose trace IDs are not uniformly random.
 
 ## Consequences
 
-- Replicas agree without coordination, so the gateway scales horizontally.
+- Replicas agree on the probabilistic decision without coordination. *(Corrected by 0007:
+  this alone does not make the gateway scale horizontally, because the other policies need
+  every span of a trace on one replica.)*
 - Tests can assert exact outcomes (`TestProbabilisticRateAndDeterminism`).
