@@ -5,6 +5,8 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Go](https://img.shields.io/badge/go-1.27-00ADD8)
 
+[Interactive case study and 90-second demo](https://rupeshwar.com/tollgate/) · [Read the case study on GitHub](portfolio/Tollgate-Case-Study.md)
+
 **An OTLP trace gateway in Go.** Tollgate sits between your services and your trace backend.
 It accepts OTLP over gRPC and HTTP, **keeps 100% of error and slow traces**, samples the rest,
 **removes sensitive data** (including LLM prompts), and **pushes back instead of falling over**
