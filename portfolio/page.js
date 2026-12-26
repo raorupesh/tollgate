@@ -58,3 +58,27 @@ function plot(index){
 tabs.forEach((b,i)=>b.onclick=()=>plot(i));
 plot(0);
 
+// Pages can return the full MP4 with no seekable ranges. Use the local
+// response as a seekable source when the browser cannot seek natively.
+const demo = document.querySelector('video');
+async function enableSeeking() {
+  const canSeek = () => demo.seekable.length && demo.seekable.end(0) > 0;
+  if (location.protocol !== 'https:' || canSeek()) return;
+  const original = demo.currentSrc;
+  try {
+    const response = await fetch(original, {cache: 'force-cache', mode: 'same-origin'});
+    if (response.status !== 200 || !response.headers.get('content-type')?.startsWith('video/mp4')) return;
+    const file = await response.blob();
+    if (canSeek() || demo.currentSrc !== original || !demo.paused || demo.currentTime) return;
+    const local = URL.createObjectURL(file);
+    demo.addEventListener('error', () => {
+      URL.revokeObjectURL(local);
+      demo.src = original;
+    }, {once:true});
+    demo.src = local;
+  } catch {
+    // Native playback and the download link remain available.
+  }
+}
+if (demo.readyState >= 1) enableSeeking();
+else demo.addEventListener('loadedmetadata', enableSeeking, {once:true});
