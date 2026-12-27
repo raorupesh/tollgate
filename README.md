@@ -1,4 +1,4 @@
-# Tollgate
+# <img src="docs/branding/project-icon.png" width="44" alt=""> Tollgate
 
 [![CI](https://github.com/raorupesh/tollgate/actions/workflows/ci.yml/badge.svg)](https://github.com/raorupesh/tollgate/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
